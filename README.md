@@ -38,6 +38,10 @@ pip install -e ".[dev]"
 uvicorn honeypot.server:app --host 0.0.0.0 --port 8000 --reload
 ```
 - 預設讀取 `config/endpoints.yaml`（包含 `POST /login`、`GET /users`、`GET /admin` 與未定義路徑 fallback）。
+- **Client IP 與 `X-Forwarded-For`**：伺服器預設只信任真實連線來源 IP——`X-Forwarded-For` 是攻擊者可偽造的 header，若直接採用會被輪替假 IP 繞過 brute-force 偵測並汙染情資。**僅在反向代理（reverse proxy）後方部署時**才開啟：
+  ```bash
+  HONEYPOT_TRUST_XFF=1 uvicorn honeypot.server:app --port 8000
+  ```
 - 若要自訂設定檔或資料庫路徑，可透過環境變數指定：
   ```bash
   HONEYPOT_CONFIG=config/endpoints.yaml HONEYPOT_DB=data/honeypot.db uvicorn honeypot.server:app --port 8000
@@ -59,10 +63,12 @@ pytest -v
 # 執行標記測試集評估（輸出 Detection Rate / TPR 與 False Positive Rate / FPR）
 python -m scripts.evaluate
 ```
-若想將評估產生的模擬流量寫入儀表板檢視，可加上 `--db data/honeypot.db`：
+若想將評估產生的模擬流量寫入儀表板檢視，請使用**獨立的資料庫檔案**（避免模擬攻擊流量混入正式情資）：
 ```bash
-python -m scripts.evaluate --db data/honeypot.db
+python -m scripts.evaluate --db data/eval.db
+streamlit run dashboard/app.py   # 側邊欄將 DB 路徑改為 data/eval.db
 ```
+評估腳本發送的每筆請求都帶有 `X-Eval-Case` header，可在儀表板的 headers 欄位中識別評估資料。
 
 ---
 

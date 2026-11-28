@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import os
 from datetime import datetime, timezone
 from pathlib import Path
@@ -14,31 +15,65 @@ from honeypot.config_loader import load_config
 from honeypot.models import SUPPORTED_METHODS, RequestEvent
 from honeypot.storage import RequestStore, process_request
 
+_PROJECT_ROOT = Path(__file__).resolve().parent.parent
+DEFAULT_CONFIG_PATH = _PROJECT_ROOT / "config" / "endpoints.yaml"
+DEFAULT_DB_PATH = _PROJECT_ROOT / "data" / "honeypot.db"
 
-def _extract_client_ip(request: Request) -> str:
-    """Resolve client IP, honoring X-Forwarded-For if present."""
-    forwarded = request.headers.get("x-forwarded-for")
-    if forwarded:
-        return forwarded.split(",")[0].strip()
-    if request.client and request.client.host:
-        return request.client.host
-    return "unknown"
+TRUST_XFF_ENV = "HONEYPOT_TRUST_XFF"
 
 
-def _build_response(payload: Any, status_code: int) -> Response:
+def _env_truthy(name: str) -> bool:
+    """Read a boolean-style environment variable."""
+    return os.environ.get(name, "").strip().lower() in {"1", "true", "yes", "on"}
+
+
+def _normalize_path(path: str) -> str:
+    """Normalize a path for comparison (trailing slash-insensitive)."""
+    return path.rstrip("/") or "/"
+
+
+def _extract_client_ip(request: Request, trust_forwarded_for: bool) -> str:
+    """Resolve client IP.
+
+    By default only the real socket IP is trusted: X-Forwarded-For is
+    attacker-controlled and would let a client spoof identities to evade
+    brute-force detection and poison the collected intelligence. Only honor
+    the header when explicitly enabled (deployment behind a reverse proxy).
+    """
+    socket_ip = request.client.host if request.client and request.client.host else "unknown"
+    if trust_forwarded_for:
+        forwarded = request.headers.get("x-forwarded-for")
+        if forwarded:
+            return forwarded.split(",")[0].strip()
+    return socket_ip
+
+
+def _build_response(
+    payload: Any,
+    status_code: int,
+    headers: dict[str, str] | None = None,
+) -> Response:
     """Return JSONResponse for structured payloads or PlainTextResponse for strings."""
     if isinstance(payload, (dict, list)):
-        return JSONResponse(content=payload, status_code=status_code)
-    return PlainTextResponse(content=str(payload), status_code=status_code)
+        return JSONResponse(content=payload, status_code=status_code, headers=headers)
+    return PlainTextResponse(content=str(payload), status_code=status_code, headers=headers)
 
 
 def create_app(
-    config_path: str | Path = "config/endpoints.yaml",
-    db_path: str | Path = "data/honeypot.db",
+    config_path: str | Path = DEFAULT_CONFIG_PATH,
+    db_path: str | Path = DEFAULT_DB_PATH,
+    trust_xff: bool | None = None,
 ) -> FastAPI:
     """Create and configure the FastAPI honeypot application from YAML."""
     config = load_config(config_path)
     store = RequestStore(db_path)
+    honor_xff = _env_truthy(TRUST_XFF_ENV) if trust_xff is None else trust_xff
+
+    defined_methods: dict[str, set[str]] = {}
+    for endpoint in config.endpoints:
+        defined_methods.setdefault(_normalize_path(endpoint.path), set()).add(
+            endpoint.method
+        )
 
     app = FastAPI(
         title="YAML-Driven API Honeypot",
@@ -55,6 +90,7 @@ def create_app(
         status_code: int,
         payload: Any,
         is_defined: bool,
+        headers: dict[str, str] | None = None,
     ) -> Response:
         raw_body = await request.body()
         body_text = raw_body.decode("utf-8", errors="replace")
@@ -67,7 +103,7 @@ def create_app(
 
         event = RequestEvent(
             timestamp=datetime.now(timezone.utc),
-            client_ip=_extract_client_ip(request),
+            client_ip=_extract_client_ip(request, honor_xff),
             method=request.method.upper(),
             path=path_str,
             query_params=dict(request.query_params),
@@ -76,8 +112,10 @@ def create_app(
             is_defined_endpoint=is_defined,
             status_code=status_code,
         )
-        process_request(event, store, config.detection)
-        return _build_response(payload, status_code)
+        # Offload blocking SQLite work so the event loop stays responsive;
+        # process_request is internally locked to keep counting atomic.
+        await asyncio.to_thread(process_request, event, store, config.detection)
+        return _build_response(payload, status_code, headers)
 
     for endpoint in config.endpoints:
         async def endpoint_handler(
@@ -100,6 +138,18 @@ def create_app(
 
     @app.api_route("/{full_path:path}", methods=sorted(SUPPORTED_METHODS))
     async def fallback_handler(request: Request, full_path: str) -> Response:  # noqa: ARG001
+        normalized = _normalize_path(f"/{full_path}")
+        allowed = defined_methods.get(normalized)
+        if allowed and request.method.upper() not in allowed:
+            # Known decoy path hit with the wrong method: 405 instead of
+            # pretending the endpoint does not exist (fallback 404).
+            return await handle_and_respond(
+                request=request,
+                status_code=405,
+                payload={"error": "Method not allowed"},
+                is_defined=True,
+                headers={"Allow": ", ".join(sorted(allowed))},
+            )
         return await handle_and_respond(
             request=request,
             status_code=config.fallback.status_code,
@@ -112,8 +162,8 @@ def create_app(
 
 def get_default_app() -> FastAPI:
     """Entrypoint for `uvicorn honeypot.server:app` using environment variables."""
-    config_path = os.environ.get("HONEYPOT_CONFIG", "config/endpoints.yaml")
-    db_path = os.environ.get("HONEYPOT_DB", "data/honeypot.db")
+    config_path = os.environ.get("HONEYPOT_CONFIG", str(DEFAULT_CONFIG_PATH))
+    db_path = os.environ.get("HONEYPOT_DB", str(DEFAULT_DB_PATH))
     return create_app(config_path=config_path, db_path=db_path)
 
 

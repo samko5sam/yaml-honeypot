@@ -75,6 +75,14 @@ class RequestEvent(BaseModel):
     is_defined_endpoint: bool = False
     status_code: int = 404
 
+    @field_validator("timestamp")
+    @classmethod
+    def ensure_timezone_aware(cls, value: datetime) -> datetime:
+        """Treat naive timestamps as UTC so storage comparisons stay consistent."""
+        if value.tzinfo is None:
+            return value.replace(tzinfo=timezone.utc)
+        return value
+
 
 class DetectionResult(BaseModel):
     """Single rule-based detection match for a RequestEvent."""

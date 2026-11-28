@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import json
 import sqlite3
+import threading
+from contextlib import closing
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
@@ -56,7 +58,7 @@ class RequestStore:
         return conn
 
     def _init_db(self) -> None:
-        with self._connect() as conn:
+        with closing(self._connect()) as conn, conn:
             conn.executescript(SCHEMA_SQL)
 
     def count_recent_logins(
@@ -68,10 +70,12 @@ class RequestStore:
     ) -> int:
         """Count POST login attempts from client_ip within the sliding time window."""
         reference_time = now or datetime.now(timezone.utc)
-        cutoff = (reference_time - timedelta(seconds=window_seconds)).isoformat()
+        # Always compare in UTC so string ordering matches chronological ordering.
+        reference_utc = reference_time.astimezone(timezone.utc)
+        cutoff = (reference_utc - timedelta(seconds=window_seconds)).isoformat()
         normalized_path = login_path.rstrip("/") or "/"
 
-        with self._connect() as conn:
+        with closing(self._connect()) as conn, conn:
             row = conn.execute(
                 """
                 SELECT COUNT(*) AS cnt
@@ -91,7 +95,7 @@ class RequestStore:
         detections: list[DetectionResult],
     ) -> int:
         """Persist a RequestEvent and its DetectionResults, returning request_id."""
-        with self._connect() as conn:
+        with closing(self._connect()) as conn, conn:
             cursor = conn.execute(
                 """
                 INSERT INTO requests (
@@ -100,7 +104,8 @@ class RequestStore:
                 ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
-                    event.timestamp.isoformat(),
+                    # Normalize to UTC so time-window comparisons are consistent.
+                    event.timestamp.astimezone(timezone.utc).isoformat(),
                     event.client_ip,
                     event.method,
                     event.path,
@@ -151,7 +156,7 @@ class RequestStore:
             query += " LIMIT ?"
             params = (limit,)
 
-        with self._connect() as conn:
+        with closing(self._connect()) as conn, conn:
             rows = conn.execute(query, params).fetchall()
 
         return [
@@ -174,7 +179,7 @@ class RequestStore:
 
     def get_endpoint_stats(self) -> list[dict[str, Any]]:
         """Return request counts and suspicious counts grouped by path and method."""
-        with self._connect() as conn:
+        with closing(self._connect()) as conn, conn:
             rows = conn.execute(
                 """
                 SELECT
@@ -192,7 +197,7 @@ class RequestStore:
 
     def get_detection_summary(self) -> dict[str, Any]:
         """Return overall counts and breakdown by attack label."""
-        with self._connect() as conn:
+        with closing(self._connect()) as conn, conn:
             totals = conn.execute(
                 """
                 SELECT
@@ -218,6 +223,11 @@ class RequestStore:
         }
 
 
+# Serializes count-then-insert so concurrent requests cannot both observe the
+# same login count (brute-force detection stays correct under to_thread).
+_LOG_LOCK = threading.Lock()
+
+
 def process_request(
     event: RequestEvent,
     store: RequestStore,
@@ -225,15 +235,16 @@ def process_request(
 ) -> list[DetectionResult]:
     """Detect suspicious patterns on an event and persist both request and detections."""
     cfg = config or DetectionConfig()
-    recent_logins = 0
-    if is_login_attempt(event, cfg):
-        recent_logins = store.count_recent_logins(
-            client_ip=event.client_ip,
-            login_path=cfg.login_path,
-            window_seconds=cfg.login_window_seconds,
-            now=event.timestamp,
-        )
+    with _LOG_LOCK:
+        recent_logins = 0
+        if is_login_attempt(event, cfg):
+            recent_logins = store.count_recent_logins(
+                client_ip=event.client_ip,
+                login_path=cfg.login_path,
+                window_seconds=cfg.login_window_seconds,
+                now=event.timestamp,
+            )
 
-    detections = analyze_request(event, recent_login_count=recent_logins, config=cfg)
-    store.log_request(event, detections)
+        detections = analyze_request(event, recent_login_count=recent_logins, config=cfg)
+        store.log_request(event, detections)
     return detections

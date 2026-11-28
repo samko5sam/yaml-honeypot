@@ -14,6 +14,10 @@ from fastapi.testclient import TestClient
 from honeypot.server import create_app
 from honeypot.storage import RequestStore
 
+# Marker header embedded in every eval request so results can be matched to
+# cases regardless of log ordering (header names are stored lowercased).
+EVAL_MARKER_HEADER = "x-eval-case"
+
 
 @dataclass
 class EvaluationReport:
@@ -48,11 +52,15 @@ def evaluate_dataset(
         target_db = Path(db_path)
 
     try:
-        app = create_app(config_path=config_path, db_path=target_db)
+        # trust_xff=True simulates distributed source IPs in a controlled eval run.
+        app = create_app(config_path=config_path, db_path=target_db, trust_xff=True)
         client = TestClient(app)
 
         for case in cases:
-            headers = {"X-Forwarded-For": case.get("client_ip", "127.0.0.1")}
+            headers = {
+                "X-Forwarded-For": case.get("client_ip", "127.0.0.1"),
+                EVAL_MARKER_HEADER: case["name"],
+            }
             client.request(
                 method=case["method"],
                 url=case["path"],
@@ -64,14 +72,39 @@ def evaluate_dataset(
         store = RequestStore(target_db)
         logs = list(reversed(store.fetch_logs()))
 
+        # Match each case to its logged request via the unique marker header,
+        # so results stay correct regardless of log ordering.
+        logs_by_case: dict[str, dict[str, Any]] = {}
+        for log in logs:
+            try:
+                logged_headers = json.loads(log["headers"])
+            except (TypeError, ValueError):
+                logged_headers = {}
+            marker = logged_headers.get(EVAL_MARKER_HEADER)
+            if marker and marker not in logs_by_case:
+                logs_by_case[marker] = log
+
         tp = fn = fp = tn = 0
         missed_cases: list[dict[str, Any]] = []
         false_alarm_cases: list[dict[str, Any]] = []
         cat_totals: dict[str, int] = {}
         cat_hits: dict[str, int] = {}
 
-        for case, log in zip(cases, logs):
+        for case in cases:
             expected = case["expected_label"]
+            log = logs_by_case.get(case["name"])
+
+            if log is None:
+                # Request never reached storage: count as a miss for attack
+                # cases; normal cases are silently skipped from TN.
+                if expected != "normal":
+                    fn += 1
+                    cat_totals[expected] = cat_totals.get(expected, 0) + 1
+                    missed_cases.append(
+                        {"name": case["name"], "expected": expected, "actual_labels": None}
+                    )
+                continue
+
             actual_labels = set(log["labels"].split(",")) if log["labels"] else set()
 
             if expected == "normal":

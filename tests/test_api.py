@@ -64,3 +64,64 @@ endpoints:
     res_old = client.get("/users")
     assert res_old.status_code == 418
     assert res_old.json() == {"msg": "custom fallback"}
+
+
+def test_xff_not_trusted_by_default(tmp_path: Path) -> None:
+    """Rotating spoofed X-Forwarded-For must not evade brute-force detection."""
+    db_path = tmp_path / "xff.db"
+    app = create_app(config_path="config/endpoints.yaml", db_path=db_path)
+    client = TestClient(app)
+
+    for i in range(10):
+        res = client.post(
+            "/login",
+            json={"username": "admin", "password": "x"},
+            headers={"X-Forwarded-For": f"1.2.3.{i}"},
+        )
+        assert res.status_code == 401
+
+    store = RequestStore(db_path)
+    summary = store.get_detection_summary()
+    # All attempts come from the same real IP: attempts beyond the default
+    # threshold of 5 are flagged even though the attacker rotates spoofed XFF.
+    assert summary["suspicious_requests"] == 5
+    assert summary["by_label"]["brute_force"] == 5
+    logs = store.fetch_logs()
+    # All requests are attributed to the real socket client, not spoofed IPs.
+    assert {log["client_ip"] for log in logs} == {"testclient"}
+
+
+def test_xff_honored_when_explicitly_enabled(tmp_path: Path) -> None:
+    db_path = tmp_path / "xff_trusted.db"
+    app = create_app(config_path="config/endpoints.yaml", db_path=db_path, trust_xff=True)
+    client = TestClient(app)
+
+    for i in range(10):
+        client.post(
+            "/login",
+            json={"username": "admin", "password": "x"},
+            headers={"X-Forwarded-For": f"1.2.3.{i}"},
+        )
+
+    store = RequestStore(db_path)
+    logs = store.fetch_logs()
+    assert {log["client_ip"] for log in logs} == {f"1.2.3.{i}" for i in range(10)}
+    # Each simulated IP only sent one attempt: no brute-force flag expected.
+    assert store.get_detection_summary()["suspicious_requests"] == 0
+
+
+def test_wrong_method_on_defined_endpoint_returns_405(tmp_path: Path) -> None:
+    db_path = tmp_path / "method.db"
+    app = create_app(config_path="config/endpoints.yaml", db_path=db_path)
+    client = TestClient(app)
+
+    res = client.post("/users")  # /users is defined as GET-only
+    assert res.status_code == 405
+    assert res.json() == {"error": "Method not allowed"}
+    assert res.headers["allow"] == "GET"
+
+    store = RequestStore(db_path)
+    logs = store.fetch_logs()
+    assert len(logs) == 1
+    assert logs[0]["is_defined_endpoint"] is True
+    assert logs[0]["status_code"] == 405
