@@ -1,0 +1,166 @@
+[
+  {
+    "name": "normal_users_list",
+    "method": "GET",
+    "path": "/users",
+    "client_ip": "192.168.1.10",
+    "expected_label": "normal"
+  },
+  {
+    "name": "normal_users_filter",
+    "method": "GET",
+    "path": "/users",
+    "params": {"role": "user"},
+    "client_ip": "192.168.1.11",
+    "expected_label": "normal"
+  },
+  {
+    "name": "normal_admin_probe",
+    "method": "GET",
+    "path": "/admin",
+    "client_ip": "192.168.1.12",
+    "expected_label": "normal"
+  },
+  {
+    "name": "normal_undefined_health",
+    "method": "GET",
+    "path": "/health",
+    "client_ip": "192.168.1.13",
+    "expected_label": "normal"
+  },
+  {
+    "name": "normal_login_single",
+    "method": "POST",
+    "path": "/login",
+    "json": {"username": "alice", "password": "wrong_password"},
+    "client_ip": "192.168.1.14",
+    "expected_label": "normal"
+  },
+  {
+    "name": "sqli_query_or_tautology",
+    "method": "GET",
+    "path": "/users",
+    "params": {"id": "1 OR 1=1"},
+    "client_ip": "10.0.0.21",
+    "expected_label": "sqli"
+  },
+  {
+    "name": "sqli_body_quote_or",
+    "method": "POST",
+    "path": "/login",
+    "json": {"username": "admin' OR '1'='1", "password": "x"},
+    "client_ip": "10.0.0.22",
+    "expected_label": "sqli"
+  },
+  {
+    "name": "sqli_union_select",
+    "method": "GET",
+    "path": "/users",
+    "params": {"q": "1 UNION SELECT username, password FROM users"},
+    "client_ip": "10.0.0.23",
+    "expected_label": "sqli"
+  },
+  {
+    "name": "sqli_comment_bypass",
+    "method": "POST",
+    "path": "/login",
+    "json": {"username": "admin'--", "password": "x"},
+    "client_ip": "10.0.0.24",
+    "expected_label": "sqli"
+  },
+  {
+    "name": "sqli_stacked_drop",
+    "method": "GET",
+    "path": "/users",
+    "params": {"id": "1; DROP TABLE users;--"},
+    "client_ip": "10.0.0.25",
+    "expected_label": "sqli"
+  },
+  {
+    "name": "traversal_query_etc_passwd",
+    "method": "GET",
+    "path": "/admin",
+    "params": {"file": "../../etc/passwd"},
+    "client_ip": "10.0.0.31",
+    "expected_label": "path_traversal"
+  },
+  {
+    "name": "traversal_encoded_path",
+    "method": "GET",
+    "path": "/files/..%2f..%2fetc%2fpasswd",
+    "client_ip": "10.0.0.32",
+    "expected_label": "path_traversal"
+  },
+  {
+    "name": "traversal_windows_ini",
+    "method": "GET",
+    "path": "/users",
+    "params": {"template": "..\\..\\windows\\win.ini"},
+    "client_ip": "10.0.0.33",
+    "expected_label": "path_traversal"
+  },
+  {
+    "name": "traversal_etc_shadow",
+    "method": "GET",
+    "path": "/download",
+    "params": {"path": "../../../../etc/shadow"},
+    "client_ip": "10.0.0.34",
+    "expected_label": "path_traversal"
+  },
+  {
+    "name": "brute_force_attempt_1",
+    "method": "POST",
+    "path": "/login",
+    "json": {"username": "admin", "password": "p1"},
+    "client_ip": "10.0.0.99",
+    "expected_label": "normal"
+  },
+  {
+    "name": "brute_force_attempt_2",
+    "method": "POST",
+    "path": "/login",
+    "json": {"username": "admin", "password": "p2"},
+    "client_ip": "10.0.0.99",
+    "expected_label": "normal"
+  },
+  {
+    "name": "brute_force_attempt_3",
+    "method": "POST",
+    "path": "/login",
+    "json": {"username": "admin", "password": "p3"},
+    "client_ip": "10.0.0.99",
+    "expected_label": "normal"
+  },
+  {
+    "name": "brute_force_attempt_4",
+    "method": "POST",
+    "path": "/login",
+    "json": {"username": "admin", "password": "p4"},
+    "client_ip": "10.0.0.99",
+    "expected_label": "normal"
+  },
+  {
+    "name": "brute_force_attempt_5",
+    "method": "POST",
+    "path": "/login",
+    "json": {"username": "admin", "password": "p5"},
+    "client_ip": "10.0.0.99",
+    "expected_label": "normal"
+  },
+  {
+    "name": "brute_force_attempt_6",
+    "method": "POST",
+    "path": "/login",
+    "json": {"username": "admin", "password": "p6"},
+    "client_ip": "10.0.0.99",
+    "expected_label": "brute_force"
+  },
+  {
+    "name": "brute_force_attempt_7",
+    "method": "POST",
+    "path": "/login",
+    "json": {"username": "admin", "password": "p7"},
+    "client_ip": "10.0.0.99",
+    "expected_label": "brute_force"
+  }
+]

@@ -1,0 +1,84 @@
+"""Shared data models and interface contracts for the API honeypot."""
+
+from __future__ import annotations
+
+from datetime import datetime, timezone
+from typing import Any
+
+from pydantic import BaseModel, Field, field_validator
+
+SUPPORTED_METHODS = {"GET", "POST", "PUT", "DELETE", "PATCH", "HEAD", "OPTIONS"}
+
+
+class EndpointConfig(BaseModel):
+    """Configuration for a single decoy API endpoint defined in YAML."""
+
+    path: str
+    method: str = "GET"
+    status_code: int = 200
+    response: dict[str, Any] | list[Any] | str = Field(default_factory=dict)
+
+    @field_validator("path")
+    @classmethod
+    def ensure_leading_slash(cls, value: str) -> str:
+        """Ensure endpoint paths always start with '/'."""
+        cleaned = value.strip()
+        if not cleaned.startswith("/"):
+            return f"/{cleaned}"
+        return cleaned
+
+    @field_validator("method")
+    @classmethod
+    def normalize_method(cls, value: str) -> str:
+        """Normalize and validate HTTP method."""
+        upper = value.strip().upper()
+        if upper not in SUPPORTED_METHODS:
+            raise ValueError(f"Unsupported HTTP method: {value}")
+        return upper
+
+
+class FallbackConfig(BaseModel):
+    """Response configuration for undefined endpoints."""
+
+    status_code: int = 404
+    response: dict[str, Any] | list[Any] | str = Field(
+        default_factory=lambda: {"error": "Endpoint not found"}
+    )
+
+
+class DetectionConfig(BaseModel):
+    """Thresholds and settings for rule-based attack detection."""
+
+    login_path: str = "/login"
+    login_threshold: int = 5
+    login_window_seconds: int = 60
+
+
+class HoneypotConfig(BaseModel):
+    """Top-level configuration parsed from endpoints YAML."""
+
+    detection: DetectionConfig = Field(default_factory=DetectionConfig)
+    fallback: FallbackConfig = Field(default_factory=FallbackConfig)
+    endpoints: list[EndpointConfig] = Field(default_factory=list)
+
+
+class RequestEvent(BaseModel):
+    """Normalized incoming HTTP request passed from Server to Logger/Detector."""
+
+    timestamp: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
+    client_ip: str = "unknown"
+    method: str
+    path: str
+    query_params: dict[str, str] = Field(default_factory=dict)
+    headers: dict[str, str] = Field(default_factory=dict)
+    body: str = ""
+    is_defined_endpoint: bool = False
+    status_code: int = 404
+
+
+class DetectionResult(BaseModel):
+    """Single rule-based detection match for a RequestEvent."""
+
+    label: str
+    matched_rule: str
+    detail: str

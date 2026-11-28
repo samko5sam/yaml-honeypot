@@ -1,0 +1,32 @@
+detection:
+  login_path: "/login"
+  login_threshold: 5
+  login_window_seconds: 60
+
+fallback:
+  status_code: 404
+  response:
+    error: "Endpoint not found"
+
+endpoints:
+  - path: "/login"
+    method: "POST"
+    status_code: 401
+    response:
+      error: "Invalid credentials"
+  - path: "/users"
+    method: "GET"
+    status_code: 200
+    response:
+      users:
+        - id: 1
+          username: "alice"
+          role: "user"
+        - id: 2
+          username: "bob"
+          role: "editor"
+  - path: "/admin"
+    method: "GET"
+    status_code: 403
+    response:
+      error: "Forbidden: admin token required"
