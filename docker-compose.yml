@@ -1,0 +1,53 @@
+services:
+  honeypot:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    ports:
+      - "${HONEYPOT_PORT:-8000}:8000"
+    environment:
+      HONEYPOT_CONFIG: "${HONEYPOT_CONFIG:-/app/config/endpoints.yaml}"
+      HONEYPOT_DB: "${HONEYPOT_DB:-/app/data/honeypot.db}"
+      HONEYPOT_TRUST_XFF: "${HONEYPOT_TRUST_XFF:-0}"
+    volumes:
+      - ./config:/app/config:ro
+      - ./data:/app/data
+    command: ["uvicorn", "honeypot.server:app", "--host", "0.0.0.0", "--port", "8000"]
+    healthcheck:
+      test: ["CMD", "python", "-c", "import socket; s = socket.create_connection(('127.0.0.1', 8000), 2); s.close()"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+    restart: unless-stopped
+
+  dashboard:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    ports:
+      - "${DASHBOARD_PORT:-8501}:8501"
+    environment:
+      HONEYPOT_DB: "${HONEYPOT_DB:-/app/data/honeypot.db}"
+    volumes:
+      - ./data:/app/data
+    command:
+      [
+        "streamlit",
+        "run",
+        "dashboard/app.py",
+        "--server.address=0.0.0.0",
+        "--server.port=8501",
+        "--server.headless=true",
+        "--browser.gatherUsageStats=false",
+      ]
+    depends_on:
+      honeypot:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8501/_stcore/health', timeout=2)"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 15s
+    restart: unless-stopped

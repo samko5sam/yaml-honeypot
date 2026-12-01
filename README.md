@@ -1,82 +1,145 @@
 # YAML 設定驅動的 API 蜜罐（行為探測情資蒐集系統）
 
-透過 YAML 設定檔動態產生誘餌 API endpoint，自動將每筆請求寫入 SQLite 並執行規則式攻擊偵測（SQL Injection、Path Traversal、Brute-force 重複登入），搭配 Streamlit 儀表板與 CSV 匯出呈現探測情資。
+這是一個**無需修改程式碼，只要編輯 YAML 設定檔**就能快速建立誘餌 API（Honeypot）的輕量系統。它會自動記錄所有打進來的探測請求、辨識常見攻擊行為，並透過視覺化儀表板呈現統計分析與匯出報告。
+
+## 核心功能
+- **YAML 動態生成誘餌 API**：透過 [`config/endpoints.yaml`](config/endpoints.yaml) 自訂路徑、HTTP Method、回傳狀態碼與假回應（預設內建 `/login`、`/users`、`/admin` 及未定義路徑的 Fallback 回應）。
+- **自動記錄與攻擊偵測**：將每筆請求的來源 IP、路徑、Query 參數、Headers 與 Body 存入 SQLite，並即時標記三類可疑行為：
+  - **SQL Injection（SQLi）**
+  - **路徑穿越（Path Traversal）**
+  - **高頻重複登入嘗試（Brute-force）**
+- **情資儀表板與 CSV 匯出**：內建 Streamlit 儀表板，顯示總請求數、可疑比例、攻擊分類、熱門探測路徑、時間趨勢圖，並支援篩選與 CSV 下載。
 
 ---
 
-## 共同開發須知（團隊成員必讀）
+## 快速開始（推薦：Docker 一鍵啟動）
 
-### 1. 建立並啟用虛擬環境
-請確保本機安裝 **Python 3.11+**（建議 3.12）：
+只要本機已安裝 **Docker** 與 **Docker Compose**，不需設定 Python 環境即可啟動整套系統：
+
+```bash
+# 1. 下載專案
+git clone https://github.com/samko5sam/yaml-honeypot.git
+cd yaml-honeypot
+
+# 2. （選用）複製環境變數範本以自訂埠號或設定
+cp .env.example .env
+
+# 3. 建置並於背景啟動「API 蜜罐」與「儀表板」
+docker compose up -d --build
+```
+
+啟動完成後，打開瀏覽器或終端機即可使用：
+- **Streamlit 情資儀表板**：`http://localhost:8501`
+- **API 蜜罐伺服器**：`http://localhost:8000`
+
+### 馬上試試看（發送模擬探測請求）
+你可以透過 `curl` 發送幾筆請求，再到 `http://localhost:8501` 點擊「重新整理資料」觀察偵測結果：
+
+```bash
+# 1. 正常存取誘餌端點
+curl http://localhost:8000/users
+
+# 2. 模擬 SQL Injection 探測
+curl "http://localhost:8000/users?id=1%20OR%201=1--"
+
+# 3. 模擬路徑穿越探測
+curl --path-as-is "http://localhost:8000/../../etc/passwd"
+
+# 4. 探測未定義的隱藏路徑（觸發 Fallback 記錄）
+curl http://localhost:8000/.env
+```
+
+### 常用 Docker 管理指令
+```bash
+# 查看服務狀態與即時日誌
+docker compose ps
+docker compose logs -f
+
+# 停止並移除容器（蒐集到的資料會保留在 ./data/honeypot.db）
+docker compose down
+```
+
+---
+
+## 自訂誘餌 API（免寫程式）
+
+編輯 [`config/endpoints.yaml`](config/endpoints.yaml) 即可調整誘餌端點或暴力破解偵測門檻：
+
+```yaml
+detection:
+  login_path: "/login"        # 監控重複登入的路徑
+  login_threshold: 5          # 時間窗內超過幾次視為 Brute-force
+  login_window_seconds: 60    # 滑動時間窗（秒）
+
+fallback:
+  status_code: 404
+  response:
+    error: "Endpoint not found"
+
+endpoints:
+  - path: "/login"
+    method: "POST"
+    status_code: 401
+    response:
+      error: "Invalid credentials"
+```
+
+修改並存檔後，重啟蜜罐容器即可生效（無需重新建置映像檔）：
+```bash
+docker compose restart honeypot
+```
+
+---
+
+## 環境變數說明
+
+可透過 `.env`（參考 [`.env.example`](.env.example)）或部署平台設定以下參數：
+
+| 變數名稱 | 預設值 | 說明 |
+| :--- | :--- | :--- |
+| `HONEYPOT_PORT` | `8000` | Docker Compose 對外開放的 API 蜜罐埠號 |
+| `DASHBOARD_PORT` | `8501` | Docker Compose 對外開放的儀表板埠號 |
+| `HONEYPOT_TRUST_XFF` | `0` | 是否信任 `X-Forwarded-For` 標頭。**部署於反向代理（如 Nginx、Traefik、Coolify）後方時請設為 `1`**，直接對外暴露時請維持 `0` 以免攻擊者偽造 IP |
+| `HONEYPOT_CONFIG` | `config/endpoints.yaml` | YAML 設定檔路徑（容器內預設 `/app/config/endpoints.yaml`） |
+| `HONEYPOT_DB` | `data/honeypot.db` | SQLite 資料庫路徑（容器內預設 `/app/data/honeypot.db`） |
+
+---
+
+## 雲端部署（Coolify）
+
+專案提供專為 Coolify 設計的 [`docker-compose.coolify.yml`](docker-compose.coolify.yml)（直接拉取 GHCR 映像檔免主機編譯、透過 Traefik 代理流量、使用 Named Volume `honeypot_data` 持久化資料庫，並預設啟用 `HONEYPOT_TRUST_XFF=1`）：
+
+1. 確認已有發布到 GHCR 的映像檔版本（或於 Git repo 推送 `v*` tag 觸發建置，詳見 [`DEVELOPMENT.md`](DEVELOPMENT.md)）。
+2. 在 Coolify 新增 **Docker Compose** 資源並連結此 Git Repository。
+3. 將 **Docker Compose Location** 設為 `/docker-compose.coolify.yml`。
+4. 在 Coolify 服務列表為兩個服務分別設定域名與內部埠號：
+   - `honeypot`：`https://api.example.com:8000`
+   - `dashboard`：`https://dash.example.com:8501`（儀表板無內建帳號密碼保護，若需公開存取建議於 Coolify / Traefik 加上 Basic Auth）
+5. 點擊 **Deploy** 完成部署。
+
+---
+
+## 本機直接執行（不使用 Docker）
+
+若希望直接在 Python 環境執行（需 **Python 3.11+**）：
 
 ```bash
 python3 -m venv .venv
-source .venv/bin/activate      # macOS / Linux
-# .venv\Scripts\activate       # Windows (PowerShell)
-```
+source .venv/bin/activate      # Windows PowerShell 請改用 .venv\Scripts\activate
+pip install -e ".[dev]"        # 若僅需啟動服務不跑測試，可改用 pip install -e .
 
-### 2. Editable Install（釘選套件版本）
-`pyproject.toml` 已將所有相依套件版本明確釘選（pinned versions），請使用 editable 模式安裝，確保修改 `honeypot/` 內的任何程式碼後不需重新安裝即可直接生效：
+# 執行自動化測試
+pytest tests/ -v
 
-```bash
-pip install --upgrade pip
-pip install -e ".[dev]"
-```
+# 終端機 1：啟動 API 蜜罐
+uvicorn honeypot.server:app --host 0.0.0.0 --port 8000
 
-> 若使用 `uv`，也可執行：`uv pip install -e ".[dev]"`。
-
-### 3. Git 協作規範
-- `.gitignore` 已排除 `.venv/`、`*.db`、`data/*.db`、`data/*.csv` 等暫存與執行期檔案，**切勿強制提交資料庫檔案至版本庫**。
-- 修改共用介面（`honeypot/models.py`）或新增套件時，請同步更新 `pyproject.toml` 並通知其他組員。
-
----
-
-## 快速啟動與展示
-
-### 1. 啟動 API 蜜罐伺服器
-```bash
-uvicorn honeypot.server:app --host 0.0.0.0 --port 8000 --reload
-```
-- 預設讀取 `config/endpoints.yaml`（包含 `POST /login`、`GET /users`、`GET /admin` 與未定義路徑 fallback）。
-- **Client IP 與 `X-Forwarded-For`**：伺服器預設只信任真實連線來源 IP——`X-Forwarded-For` 是攻擊者可偽造的 header，若直接採用會被輪替假 IP 繞過 brute-force 偵測並汙染情資。**僅在反向代理（reverse proxy）後方部署時**才開啟：
-  ```bash
-  HONEYPOT_TRUST_XFF=1 uvicorn honeypot.server:app --port 8000
-  ```
-- 若要自訂設定檔或資料庫路徑，可透過環境變數指定：
-  ```bash
-  HONEYPOT_CONFIG=config/endpoints.yaml HONEYPOT_DB=data/honeypot.db uvicorn honeypot.server:app --port 8000
-  ```
-- **無須修改 Python 程式碼**：直接編輯 `config/endpoints.yaml` 新增或調整 `path`、`method`、`status_code`、`response`，重啟伺服器即可生效。
-
-### 2. 啟動 Streamlit 儀表板
-另開一個終端機（同樣啟用 `.venv`）：
-```bash
+# 終端機 2：啟動儀表板
 streamlit run dashboard/app.py
 ```
-儀表板提供總請求數、可疑請求數、攻擊分類、熱門探測路徑、時間趨勢圖，以及 **CSV 摘要匯出**。
-
-### 3. 執行自動化測試與偵測效能評估
-```bash
-# 執行單元與端對端測試
-pytest -v
-
-# 執行標記測試集評估（輸出 Detection Rate / TPR 與 False Positive Rate / FPR）
-python -m scripts.evaluate
-```
-若想將評估產生的模擬流量寫入儀表板檢視，請使用**獨立的資料庫檔案**（避免模擬攻擊流量混入正式情資）：
-```bash
-python -m scripts.evaluate --db data/eval.db
-streamlit run dashboard/app.py   # 側邊欄將 DB 路徑改為 data/eval.db
-```
-評估腳本發送的每筆請求都帶有 `X-Eval-Case` header，可在儀表板的 headers 欄位中識別評估資料。
 
 ---
 
-## 專案架構與三人分工
+## 參與開發與測試
 
-| 負責人 | 負責模組 | 職責說明 |
-| :--- | :--- | :--- |
-| **共用介面** | `honeypot/models.py`, `config/endpoints.yaml` | 定義 `RequestEvent`、`DetectionResult`、`HoneypotConfig` 與預設 YAML |
-| **Person 1** | `honeypot/config_loader.py`, `honeypot/server.py`, `tests/test_api.py` | 解析 YAML、動態註冊 FastAPI 路由、處理未定義路徑並轉發請求 |
-| **Person 2** | `honeypot/detector.py`, `honeypot/storage.py`, `tests/test_detector.py` | SQLite 儲存、三類攻擊規則偵測（SQLi / Path Traversal / Brute-force）與統計查詢 |
-| **Person 3** | `dashboard/app.py`, `scripts/labeled_requests.json`, `scripts/evaluate.py`, `tests/test_e2e_eval.py` | Streamlit 儀表板、CSV 匯出、標記測試集與 TPR/FPR 評估 |
+想修改程式、執行 `pytest` 自動化測試、跑偵測效能評估（TPR / FPR）或發布新版本映像檔，請參閱 **[開發者指南（DEVELOPMENT.md）](DEVELOPMENT.md)**。
