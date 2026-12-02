@@ -105,17 +105,20 @@ docker compose restart honeypot
 
 ---
 
-## 雲端部署（Coolify）
+## 雲端部署
+
+若要將蜜罐與儀表板部署至雲端主機或託管平台，可依環境選擇以下方式：
+
+### Coolify
 
 專案提供專為 Coolify 設計的 [`docker-compose.coolify.yml`](docker-compose.coolify.yml)（直接拉取 GHCR 映像檔免主機編譯、透過 Traefik 代理流量、使用 Named Volume `honeypot_data` 持久化資料庫，並預設啟用 `HONEYPOT_TRUST_XFF=1`）：
 
-1. 確認已有發布到 GHCR 的映像檔版本（或於 Git repo 推送 `v*` tag 觸發建置，詳見 [`DEVELOPMENT.md`](DEVELOPMENT.md)）。
-2. 在 Coolify 新增 **Docker Compose** 資源並連結此 Git Repository。
-3. 將 **Docker Compose Location** 設為 `/docker-compose.coolify.yml`。
-4. 在 Coolify 服務列表為兩個服務分別設定域名與內部埠號：
+1. 在 Coolify 新增 **Docker Compose** 資源並連結此 Git Repository。
+2. 將 **Docker Compose Location** 設為 `/docker-compose.coolify.yml`。
+3. 在 Coolify 服務列表為兩個服務分別設定域名與內部埠號：
    - `honeypot`：`https://api.example.com:8000`
    - `dashboard`：`https://dash.example.com:8501`（儀表板無內建帳號密碼保護，若需公開存取建議於 Coolify / Traefik 加上 Basic Auth）
-5. 點擊 **Deploy** 完成部署。
+4. 點擊 **Deploy** 完成部署。
 
 ---
 
