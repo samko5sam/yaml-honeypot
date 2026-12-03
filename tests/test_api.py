@@ -6,6 +6,7 @@ from fastapi.testclient import TestClient
 
 from honeypot.server import create_app
 from honeypot.storage import RequestStore
+import json
 
 
 def test_default_yaml_endpoints_and_fallback(tmp_path: Path) -> None:
@@ -125,3 +126,25 @@ def test_wrong_method_on_defined_endpoint_returns_405(tmp_path: Path) -> None:
     assert len(logs) == 1
     assert logs[0]["is_defined_endpoint"] is True
     assert logs[0]["status_code"] == 405
+
+def test_query_parameters_do_not_override_config(tmp_path: Path) -> None:
+    db_path = tmp_path / "query_params.db"
+    app = create_app(
+        config_path="config/endpoints.yaml",
+        db_path=db_path,
+    )
+    client = TestClient(app)
+    params = {"_status_code": "201", "_response": "unexpected message"}
+
+    res = client.get("/users", params=params)
+
+    #Verify that the query parameters do not override the configured response
+    assert res.status_code == 200
+    assert "users" in res.json()
+
+    #Verify that the query parameters are still collected
+    store = RequestStore(db_path)
+    logs = store.fetch_logs()
+    assert len(logs) == 1
+    assert json.loads(logs[0]["query_params"]) == params
+    assert logs[0]["status_code"] == 200

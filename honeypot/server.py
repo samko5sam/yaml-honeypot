@@ -117,22 +117,24 @@ def create_app(
         await asyncio.to_thread(process_request, event, store, config.detection)
         return _build_response(payload, status_code, headers)
 
-    for endpoint in config.endpoints:
-        async def endpoint_handler(
-            request: Request,
-            _status_code: int = endpoint.status_code,
-            _response: Any = endpoint.response,
-        ) -> Response:
+
+    def make_endpoint_handler(status_code: int, payload: Any):
+        """Create a handler with its own endpoint configuration."""
+
+        async def endpoint_handler(request: Request) -> Response:
             return await handle_and_respond(
                 request=request,
-                status_code=_status_code,
-                payload=_response,
+                status_code=status_code,
+                payload=payload,
                 is_defined=True,
             )
+        return endpoint_handler
+
+    for endpoint in config.endpoints:
 
         app.add_api_route(
             endpoint.path,
-            endpoint_handler,
+            make_endpoint_handler(endpoint.status_code, endpoint.response),
             methods=[endpoint.method],
         )
 
