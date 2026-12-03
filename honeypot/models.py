@@ -15,7 +15,7 @@ class EndpointConfig(BaseModel):
 
     path: str
     method: str = "GET"
-    status_code: int = 200
+    status_code: int = Field(default=200, ge=100, le=599)
     response: dict[str, Any] | list[Any] | str = Field(default_factory=dict)
 
     @field_validator("path")
@@ -23,6 +23,8 @@ class EndpointConfig(BaseModel):
     def ensure_leading_slash(cls, value: str) -> str:
         """Ensure endpoint paths always start with '/'."""
         cleaned = value.strip()
+        if not cleaned:
+            raise ValueError("Endpoint path cannot be empty")
         if not cleaned.startswith("/"):
             return f"/{cleaned}"
         return cleaned
@@ -40,7 +42,7 @@ class EndpointConfig(BaseModel):
 class FallbackConfig(BaseModel):
     """Response configuration for undefined endpoints."""
 
-    status_code: int = 404
+    status_code: int = Field(default=404, ge=100, le=599)
     response: dict[str, Any] | list[Any] | str = Field(
         default_factory=lambda: {"error": "Endpoint not found"}
     )
@@ -50,8 +52,8 @@ class DetectionConfig(BaseModel):
     """Thresholds and settings for rule-based attack detection."""
 
     login_path: str = "/login"
-    login_threshold: int = 5
-    login_window_seconds: int = 60
+    login_threshold: int = Field(default=5, gt=0)
+    login_window_seconds: int = Field(default=60, gt=0)
 
 
 class HoneypotConfig(BaseModel):
@@ -60,6 +62,18 @@ class HoneypotConfig(BaseModel):
     detection: DetectionConfig = Field(default_factory=DetectionConfig)
     fallback: FallbackConfig = Field(default_factory=FallbackConfig)
     endpoints: list[EndpointConfig] = Field(default_factory=list)
+
+    @field_validator("endpoints")
+    @classmethod
+    def validate_unique_endpoints(cls, endpoints: list[EndpointConfig]) -> list[EndpointConfig]:
+        """Ensure no duplicate endpoint paths and methods exist."""
+        seen = set()
+        for endpoint in endpoints:
+            key = (endpoint.path, endpoint.method)
+            if key in seen:
+                raise ValueError(f"Duplicate endpoint: {endpoint.method} [{endpoint.path}]")
+            seen.add(key)
+        return endpoints
 
 
 class RequestEvent(BaseModel):
