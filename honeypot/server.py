@@ -20,7 +20,7 @@ DEFAULT_CONFIG_PATH = _PROJECT_ROOT / "config" / "endpoints.yaml"
 DEFAULT_DB_PATH = _PROJECT_ROOT / "data" / "honeypot.db"
 
 TRUST_XFF_ENV = "HONEYPOT_TRUST_XFF"
-
+MAX_BODY_SIZE = 1024 * 1024  # 1 MB
 
 def _env_truthy(name: str) -> bool:
     """Read a boolean-style environment variable."""
@@ -92,8 +92,25 @@ def create_app(
         is_defined: bool,
         headers: dict[str, str] | None = None,
     ) -> Response:
-        raw_body = await request.body()
-        body_text = raw_body.decode("utf-8", errors="replace")
+        #raw_body = await request.body()
+        #body_text = raw_body.decode("utf-8", errors="replace")
+        raw_body = bytearray()
+        body_too_large = False
+
+        async for chunk in request.stream():
+            if len(raw_body) + len(chunk) > MAX_BODY_SIZE:
+                body_too_large = True
+                break
+
+            raw_body.extend(chunk)
+
+        if body_too_large:
+            status_code = 413
+            payload = {"error": "Request body too large"}
+            headers = None
+            body_text = "[Oversized request body omitted]"
+        else:
+            body_text = raw_body.decode("utf-8", errors="replace")
         raw_path = request.scope.get("raw_path")
         path_str = (
             raw_path.decode("utf-8", errors="replace")

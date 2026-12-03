@@ -148,3 +148,30 @@ def test_query_parameters_do_not_override_config(tmp_path: Path) -> None:
     assert len(logs) == 1
     assert json.loads(logs[0]["query_params"]) == params
     assert logs[0]["status_code"] == 200
+
+def test_oversized_request_body_is_rejected(tmp_path: Path) -> None:
+    db_path = tmp_path / "large_body.db"
+    app = create_app(
+        config_path="config/endpoints.yaml",
+        db_path=db_path,
+    )
+    client = TestClient(app)
+
+    large_body = b"x" * (1024 * 1024 + 1)
+
+    res = client.post(
+        "/login",
+        content=large_body,
+        headers={"Content-Type": "text/plain"},
+    )
+
+    assert res.status_code == 413
+    #Verify that oversized requests are rejected and recorded
+    assert res.json() == {"error": "Request body too large"}
+
+    store = RequestStore(db_path)
+    logs = store.fetch_logs()
+
+    assert len(logs) == 1
+    assert logs[0]["status_code"] == 413
+    assert logs[0]["body"] == "[Oversized request body omitted]"
