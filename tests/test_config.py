@@ -1,0 +1,52 @@
+
+"""Tests for honeypot configuration validation (Person 1)."""
+
+import pytest
+from pydantic import ValidationError
+
+from honeypot.models import (
+    EndpointConfig,
+    FallbackConfig,
+    DetectionConfig,
+    HoneypotConfig,
+)
+
+
+def test_invalid_endpoint_status_code():
+    with pytest.raises(ValidationError):
+        EndpointConfig(path="/users", status_code=999)
+
+
+def test_empty_endpoint_path():
+    with pytest.raises(ValidationError):
+        EndpointConfig(path="")
+
+
+def test_invalid_fallback_status_code():
+    with pytest.raises(ValidationError):
+        FallbackConfig(status_code=-1)
+
+
+def test_negative_login_threshold():
+    with pytest.raises(ValidationError):
+        DetectionConfig(login_threshold=-5)
+
+
+def test_invalid_login_window():
+    with pytest.raises(ValidationError):
+        DetectionConfig(login_window_seconds=0)
+
+
+def test_duplicate_endpoints():
+    with pytest.raises(ValidationError):
+        HoneypotConfig(endpoints=[
+            EndpointConfig(path="/users", method="GET"),
+            EndpointConfig(path="/users", method="GET"),
+        ])
+
+def test_duplicate_endpoints_with_trailing_slash():
+    with pytest.raises(ValidationError):
+        HoneypotConfig(endpoints=[
+            EndpointConfig(path="/users", method="GET"),
+            EndpointConfig(path="/users/", method="GET"),
+        ])

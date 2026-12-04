@@ -6,6 +6,8 @@ from fastapi.testclient import TestClient
 
 from honeypot.server import create_app
 from honeypot.storage import RequestStore
+import json
+import sqlite3
 
 
 def test_default_yaml_endpoints_and_fallback(tmp_path: Path) -> None:
@@ -125,3 +127,95 @@ def test_wrong_method_on_defined_endpoint_returns_405(tmp_path: Path) -> None:
     assert len(logs) == 1
     assert logs[0]["is_defined_endpoint"] is True
     assert logs[0]["status_code"] == 405
+
+def test_query_parameters_do_not_override_config(tmp_path: Path) -> None:
+    db_path = tmp_path / "query_params.db"
+    app = create_app(
+        config_path="config/endpoints.yaml",
+        db_path=db_path,
+    )
+    client = TestClient(app)
+    params = {"_status_code": "201", "_response": "unexpected message"}
+
+    res = client.get("/users", params=params)
+
+    #Verify that the query parameters do not override the configured response
+    assert res.status_code == 200
+    assert "users" in res.json()
+
+    #Verify that the query parameters are still collected
+    store = RequestStore(db_path)
+    logs = store.fetch_logs()
+    assert len(logs) == 1
+    assert json.loads(logs[0]["query_params"]) == params
+    assert logs[0]["status_code"] == 200
+
+def test_oversized_request_body_is_rejected(tmp_path: Path) -> None:
+    db_path = tmp_path / "large_body.db"
+    app = create_app(
+        config_path="config/endpoints.yaml",
+        db_path=db_path,
+    )
+    client = TestClient(app)
+
+    large_body = b"x" * (1024 * 1024 + 1)
+
+    res = client.post(
+        "/login",
+        content=large_body,
+        headers={"Content-Type": "text/plain"},
+    )
+
+    assert res.status_code == 413
+    #Verify that oversized requests are rejected and recorded
+    assert res.json() == {"error": "Request body too large"}
+
+    store = RequestStore(db_path)
+    logs = store.fetch_logs()
+
+    assert len(logs) == 1
+    assert logs[0]["status_code"] == 413
+    assert logs[0]["body"] == "[Oversized request body omitted]"
+
+def test_database_failure_does_not_break_response(
+    tmp_path: Path, monkeypatch, caplog
+) -> None:
+    db_path = tmp_path / "db_failure.db"
+    app = create_app(
+        config_path="config/endpoints.yaml",
+        db_path=db_path,
+    )
+    client = TestClient(app, raise_server_exceptions=False)
+
+    def failing_process_request(*args, **kwargs):
+        raise sqlite3.OperationalError("database is locked")
+
+    monkeypatch.setattr(
+        "honeypot.server.process_request",
+        failing_process_request,
+    )
+
+    res = client.get("/users")
+
+    assert res.status_code == 200
+    assert "users" in res.json()
+    assert "Failed to process or store request" in caplog.text
+
+def test_trailing_slash_consistency(tmp_path: Path) -> None:
+    db_path = tmp_path / "trailing_slash.db"
+    app = create_app(
+        config_path="config/endpoints.yaml",
+        db_path=db_path,
+    )
+    client = TestClient(app)
+
+    res_normal = client.get("/users")
+    res_slash = client.get("/users/")
+
+    assert res_normal.status_code == 200
+    assert res_slash.status_code == 200
+    assert res_normal.json() == res_slash.json()
+
+    assert client.post("/login/").status_code == 401
+    assert client.post("/users/").status_code == 405
+    assert client.get("/unknown/").status_code == 404

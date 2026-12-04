@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import asyncio
 import os
+import logging
+import sqlite3
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -15,12 +17,14 @@ from honeypot.config_loader import load_config
 from honeypot.models import SUPPORTED_METHODS, RequestEvent
 from honeypot.storage import RequestStore, process_request
 
+
 _PROJECT_ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_CONFIG_PATH = _PROJECT_ROOT / "config" / "endpoints.yaml"
 DEFAULT_DB_PATH = _PROJECT_ROOT / "data" / "honeypot.db"
 
 TRUST_XFF_ENV = "HONEYPOT_TRUST_XFF"
-
+MAX_BODY_SIZE = 1024 * 1024  # 1 MB
+logger = logging.getLogger(__name__)
 
 def _env_truthy(name: str) -> bool:
     """Read a boolean-style environment variable."""
@@ -92,8 +96,25 @@ def create_app(
         is_defined: bool,
         headers: dict[str, str] | None = None,
     ) -> Response:
-        raw_body = await request.body()
-        body_text = raw_body.decode("utf-8", errors="replace")
+        #raw_body = await request.body()
+        #body_text = raw_body.decode("utf-8", errors="replace")
+        raw_body = bytearray()
+        body_too_large = False
+
+        async for chunk in request.stream():
+            if len(raw_body) + len(chunk) > MAX_BODY_SIZE:
+                body_too_large = True
+                break
+
+            raw_body.extend(chunk)
+
+        if body_too_large:
+            status_code = 413
+            payload = {"error": "Request body too large"}
+            headers = None
+            body_text = "[Oversized request body omitted]"
+        else:
+            body_text = raw_body.decode("utf-8", errors="replace")
         raw_path = request.scope.get("raw_path")
         path_str = (
             raw_path.decode("utf-8", errors="replace")
@@ -114,27 +135,43 @@ def create_app(
         )
         # Offload blocking SQLite work so the event loop stays responsive;
         # process_request is internally locked to keep counting atomic.
-        await asyncio.to_thread(process_request, event, store, config.detection)
+        try:
+            await asyncio.to_thread(process_request, event, store, config.detection)
+        except sqlite3.Error: 
+            logger.exception("Failed to process or store request")
+
         return _build_response(payload, status_code, headers)
 
-    for endpoint in config.endpoints:
-        async def endpoint_handler(
-            request: Request,
-            _status_code: int = endpoint.status_code,
-            _response: Any = endpoint.response,
-        ) -> Response:
+
+    def make_endpoint_handler(status_code: int, payload: Any):
+        """Create a handler with its own endpoint configuration."""
+
+        async def endpoint_handler(request: Request) -> Response:
             return await handle_and_respond(
                 request=request,
-                status_code=_status_code,
-                payload=_response,
+                status_code=status_code,
+                payload=payload,
                 is_defined=True,
             )
+        return endpoint_handler
+
+    for endpoint in config.endpoints:
+        path = _normalize_path(endpoint.path)
+        handler = make_endpoint_handler(endpoint.status_code, endpoint.response)
+
 
         app.add_api_route(
-            endpoint.path,
-            endpoint_handler,
+            path,
+            handler,
             methods=[endpoint.method],
         )
+
+        if path != "/":
+            app.add_api_route(
+                path + "/",
+                handler,
+                methods=[endpoint.method],
+            )
 
     @app.api_route("/{full_path:path}", methods=sorted(SUPPORTED_METHODS))
     async def fallback_handler(request: Request, full_path: str) -> Response:  # noqa: ARG001
