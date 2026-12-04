@@ -7,6 +7,7 @@ from fastapi.testclient import TestClient
 from honeypot.server import create_app
 from honeypot.storage import RequestStore
 import json
+import sqlite3
 
 
 def test_default_yaml_endpoints_and_fallback(tmp_path: Path) -> None:
@@ -175,3 +176,27 @@ def test_oversized_request_body_is_rejected(tmp_path: Path) -> None:
     assert len(logs) == 1
     assert logs[0]["status_code"] == 413
     assert logs[0]["body"] == "[Oversized request body omitted]"
+
+def test_database_failure_does_not_break_response(
+    tmp_path: Path, monkeypatch, caplog
+) -> None:
+    db_path = tmp_path / "db_failure.db"
+    app = create_app(
+        config_path="config/endpoints.yaml",
+        db_path=db_path,
+    )
+    client = TestClient(app, raise_server_exceptions=False)
+
+    def failing_process_request(*args, **kwargs):
+        raise sqlite3.OperationalError("database is locked")
+
+    monkeypatch.setattr(
+        "honeypot.server.process_request",
+        failing_process_request,
+    )
+
+    res = client.get("/users")
+
+    assert res.status_code == 200
+    assert "users" in res.json()
+    assert "Failed to process or store request" in caplog.text

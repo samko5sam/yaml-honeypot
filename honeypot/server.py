@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import asyncio
 import os
+import logging
+import sqlite3
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -15,12 +17,14 @@ from honeypot.config_loader import load_config
 from honeypot.models import SUPPORTED_METHODS, RequestEvent
 from honeypot.storage import RequestStore, process_request
 
+
 _PROJECT_ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_CONFIG_PATH = _PROJECT_ROOT / "config" / "endpoints.yaml"
 DEFAULT_DB_PATH = _PROJECT_ROOT / "data" / "honeypot.db"
 
 TRUST_XFF_ENV = "HONEYPOT_TRUST_XFF"
 MAX_BODY_SIZE = 1024 * 1024  # 1 MB
+logger = logging.getLogger(__name__)
 
 def _env_truthy(name: str) -> bool:
     """Read a boolean-style environment variable."""
@@ -131,7 +135,11 @@ def create_app(
         )
         # Offload blocking SQLite work so the event loop stays responsive;
         # process_request is internally locked to keep counting atomic.
-        await asyncio.to_thread(process_request, event, store, config.detection)
+        try:
+            await asyncio.to_thread(process_request, event, store, config.detection)
+        except sqlite3.Error: 
+            logger.exception("Failed to process or store request")
+            
         return _build_response(payload, status_code, headers)
 
 
