@@ -55,10 +55,15 @@ class DetectionConfig(BaseModel):
     login_threshold: int = Field(default=5, gt=0)
     login_window_seconds: int = Field(default=60, gt=0)
 
+class ServerConfig(BaseModel):
+    """Configuraton for honeypot server settings"""
+    max_body_size: int = Field(default=1024 * 1024, gt=0)  # Default to 1 MB
+
 
 class HoneypotConfig(BaseModel):
     """Top-level configuration parsed from endpoints YAML."""
 
+    server: ServerConfig = Field(default_factory=ServerConfig)
     detection: DetectionConfig = Field(default_factory=DetectionConfig)
     fallback: FallbackConfig = Field(default_factory=FallbackConfig)
     endpoints: list[EndpointConfig] = Field(default_factory=list)
