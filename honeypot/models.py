@@ -69,7 +69,7 @@ class HoneypotConfig(BaseModel):
         """Ensure no duplicate endpoint paths and methods exist."""
         seen = set()
         for endpoint in endpoints:
-            key = (endpoint.path, endpoint.method)
+            key = (endpoint.path.rstrip("/") or "/", endpoint.method)
             if key in seen:
                 raise ValueError(f"Duplicate endpoint: {endpoint.method} [{endpoint.path}]")
             seen.add(key)

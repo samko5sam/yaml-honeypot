@@ -200,3 +200,22 @@ def test_database_failure_does_not_break_response(
     assert res.status_code == 200
     assert "users" in res.json()
     assert "Failed to process or store request" in caplog.text
+
+def test_trailing_slash_consistency(tmp_path: Path) -> None:
+    db_path = tmp_path / "trailing_slash.db"
+    app = create_app(
+        config_path="config/endpoints.yaml",
+        db_path=db_path,
+    )
+    client = TestClient(app)
+
+    res_normal = client.get("/users")
+    res_slash = client.get("/users/")
+
+    assert res_normal.status_code == 200
+    assert res_slash.status_code == 200
+    assert res_normal.json() == res_slash.json()
+
+    assert client.post("/login/").status_code == 401
+    assert client.post("/users/").status_code == 405
+    assert client.get("/unknown/").status_code == 404

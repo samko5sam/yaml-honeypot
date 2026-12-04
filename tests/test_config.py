@@ -43,3 +43,10 @@ def test_duplicate_endpoints():
             EndpointConfig(path="/users", method="GET"),
             EndpointConfig(path="/users", method="GET"),
         ])
+
+def test_duplicate_endpoints_with_trailing_slash():
+    with pytest.raises(ValidationError):
+        HoneypotConfig(endpoints=[
+            EndpointConfig(path="/users", method="GET"),
+            EndpointConfig(path="/users/", method="GET"),
+        ])

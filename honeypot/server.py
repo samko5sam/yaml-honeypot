@@ -139,7 +139,7 @@ def create_app(
             await asyncio.to_thread(process_request, event, store, config.detection)
         except sqlite3.Error: 
             logger.exception("Failed to process or store request")
-            
+
         return _build_response(payload, status_code, headers)
 
 
@@ -156,12 +156,22 @@ def create_app(
         return endpoint_handler
 
     for endpoint in config.endpoints:
+        path = _normalize_path(endpoint.path)
+        handler = make_endpoint_handler(endpoint.status_code, endpoint.response)
+
 
         app.add_api_route(
-            endpoint.path,
-            make_endpoint_handler(endpoint.status_code, endpoint.response),
+            path,
+            handler,
             methods=[endpoint.method],
         )
+
+        if path != "/":
+            app.add_api_route(
+                path + "/",
+                handler,
+                methods=[endpoint.method],
+            )
 
     @app.api_route("/{full_path:path}", methods=sorted(SUPPORTED_METHODS))
     async def fallback_handler(request: Request, full_path: str) -> Response:  # noqa: ARG001
