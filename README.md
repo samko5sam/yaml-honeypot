@@ -111,14 +111,21 @@ docker compose restart honeypot
 
 ### Coolify
 
-專案提供專為 Coolify 設計的 [`docker-compose.coolify.yml`](docker-compose.coolify.yml)（直接拉取 GHCR 映像檔免主機編譯、透過 Traefik 代理流量、使用 Named Volume `honeypot_data` 持久化資料庫，並預設啟用 `HONEYPOT_TRUST_XFF=1`）：
+專案提供專為 Coolify 設計的 [`docker-compose.coolify.yml`](docker-compose.coolify.yml)（直接拉取 GHCR 映像檔免主機編譯、透過 Caddy 為儀表板加上 Basic Auth 保護、使用 Named Volume `honeypot_data` 持久化資料庫，並預設啟用 `HONEYPOT_TRUST_XFF=1`）：
 
-1. 在 Coolify 新增 **Docker Compose** 資源並連結此 Git Repository。
-2. 將 **Docker Compose Location** 設為 `/docker-compose.coolify.yml`。
-3. 在 Coolify 服務列表為兩個服務分別設定域名與內部埠號：
+1. 先產生儀表板 Basic Auth 密碼雜湊（使用互動式輸入，密碼不會留在 shell 歷史紀錄或系統行程清單中）：
+   ```bash
+   docker run --rm -it caddy:2-alpine caddy hash-password
+   ```
+2. 在 Coolify 新增 **Docker Compose** 資源並連結此 Git Repository。
+3. 將 **Docker Compose Location** 設為 `/docker-compose.coolify.yml`。
+4. 在 Coolify 的 **Environment Variables** 新增儀表板登入帳密（未設定時 `dashboard-proxy` 會拒絕啟動，確保不意外裸奔）：
+   - `DASHBOARD_USER`：例如 `admin`
+   - `DASHBOARD_PASSWORD_HASH`：填入步驟 1 產出的 `$2a$...` 雜湊字串（**務必勾選 Coolify 的 `Is Literal?`**，避免 `$` 被當成環境變數展開）
+5. 在 Coolify 服務列表為以下兩個對外服務設定域名與內部埠號（`dashboard` 本身**不要**綁定域名）：
    - `honeypot`：`https://api.example.com:8000`
-   - `dashboard`：`https://dash.example.com:8501`（儀表板無內建帳號密碼保護，若需公開存取建議於 Coolify / Traefik 加上 Basic Auth）
-4. 點擊 **Deploy** 完成部署。
+   - `dashboard-proxy`：`https://dash.example.com:80`
+6. 點擊 **Deploy** 完成部署。
 
 ---
 
