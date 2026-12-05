@@ -17,6 +17,8 @@ if str(_PROJECT_ROOT) not in sys.path:
 
 from honeypot.storage import RequestStore
 
+DEFAULT_DATA_DIR = _PROJECT_ROOT / "data"
+ALLOWED_DB_SUFFIXES = {".db", ".sqlite", ".sqlite3"}
 CSV_FORMULA_PREFIXES = ("=", "+", "-", "@")
 CSV_CONTROL_PREFIXES = ("\t", "\r")
 
@@ -158,6 +160,63 @@ def filter_logs_df(
     return filtered
 
 
+def _format_db_label(path: Path) -> str:
+    """Format a DB path concisely relative to project root when possible."""
+    try:
+        return str(path.resolve().relative_to(_PROJECT_ROOT.resolve()))
+    except ValueError:
+        return str(path)
+
+
+def list_allowed_databases(
+    data_dir: Path = DEFAULT_DATA_DIR,
+    configured_db: str | None = None,
+) -> list[Path]:
+    """Return allowlisted SQLite database paths from configured_db and data_dir.
+
+    Only regular database files resolving inside data_dir (no symlink escapes)
+    plus the operator-configured HONEYPOT_DB path are permitted.
+    """
+    candidates: list[Path] = []
+    seen_resolved: set[Path] = set()
+
+    env_db = (configured_db or "").strip()
+    primary = Path(env_db) if env_db else (data_dir / "honeypot.db")
+    if not primary.is_absolute():
+        primary = _PROJECT_ROOT / primary
+    primary_resolved = primary.resolve()
+    candidates.append(primary)
+    seen_resolved.add(primary_resolved)
+
+    if data_dir.exists() and data_dir.is_dir():
+        data_dir_resolved = data_dir.resolve()
+        for entry in sorted(data_dir.iterdir()):
+            if entry.suffix.lower() not in ALLOWED_DB_SUFFIXES:
+                continue
+            try:
+                resolved = entry.resolve()
+            except OSError:
+                continue
+            # Block symlinks inside data_dir that escape to arbitrary host paths.
+            if not resolved.is_relative_to(data_dir_resolved):
+                continue
+            if not resolved.is_file():
+                continue
+            if resolved not in seen_resolved:
+                candidates.append(entry)
+                seen_resolved.add(resolved)
+
+    return candidates
+
+
+def resolve_selected_db(selected_label: str, allowed_paths: list[Path]) -> Path:
+    """Resolve a user-selected label back to an allowlisted Path."""
+    mapping = {_format_db_label(p): p for p in allowed_paths}
+    if selected_label not in mapping:
+        raise ValueError(f"Database selection is not in the allowlist: {selected_label!r}")
+    return mapping[selected_label]
+
+
 def main() -> None:
     """Render the Streamlit honeypot intelligence dashboard."""
     st.set_page_config(
@@ -168,15 +227,28 @@ def main() -> None:
 
     st.title("🛡️ YAML-Driven API Honeypot — 情資儀表板")
 
-    default_db = os.environ.get("HONEYPOT_DB", "data/honeypot.db")
+    configured_db = os.environ.get("HONEYPOT_DB", "data/honeypot.db")
+    allowed_dbs = list_allowed_databases(
+        data_dir=DEFAULT_DATA_DIR,
+        configured_db=configured_db,
+    )
+    db_labels = [_format_db_label(p) for p in allowed_dbs]
+
     with st.sidebar:
         st.header("設定")
-        db_path = st.text_input("SQLite 資料庫路徑", value=default_db)
+        selected_label = st.selectbox(
+            "選擇資料庫（僅限 data/ 與系統設定）",
+            options=db_labels,
+        )
         if st.button("重新整理資料"):
             st.rerun()
 
-    if not Path(db_path).exists():
-        st.warning(f"找不到資料庫檔案：`{db_path}`。請先啟動蜜罐伺服器並發送測試請求。")
+    db_path = resolve_selected_db(selected_label, allowed_dbs)
+    if not db_path.exists():
+        st.warning(f"找不到資料庫檔案：`{selected_label}`。請先啟動蜜罐伺服器並發送測試請求。")
+        st.stop()
+    if not db_path.is_file():
+        st.error(f"所選路徑不是有效的資料庫檔案：`{selected_label}`。")
         st.stop()
 
     try:

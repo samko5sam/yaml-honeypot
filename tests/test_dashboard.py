@@ -22,7 +22,9 @@ from dashboard.app import (
     compute_trend_df,
     extract_available_labels,
     filter_logs_df,
+    list_allowed_databases,
     prepare_csv_bytes,
+    resolve_selected_db,
     sanitize_csv_cell,
 )
 from honeypot.models import RequestEvent
@@ -304,8 +306,35 @@ def test_streamlit_dashboard_renders_missing_empty_and_populated_db(
     assert not at_pop.exception
     assert [m.value for m in at_pop.metric] == ["2", "1", "50.0%", "2"]
 
-    # Interact with status filter selectbox
-    at_pop.selectbox[0].set_value("僅可疑請求").run()
+    # Sidebar uses selectbox for DB selection (no arbitrary filesystem text_input).
+    assert len(at_pop.text_input) == 1
+
+    # Interact with status filter selectbox (index 0 is sidebar DB selector).
+    status_box = next(sb for sb in at_pop.selectbox if sb.label == "篩選條件")
+    status_box.set_value("僅可疑請求").run()
     assert not at_pop.exception
     assert any("1 / 2" in c.value for c in at_pop.caption)
+
+
+def test_list_allowed_databases_blocks_escapes_and_non_db_files(tmp_path: Path) -> None:
+    """Allowlist must only expose safe DB files in data_dir plus configured_db."""
+    data_dir = tmp_path / "data"
+    data_dir.mkdir()
+    outside = tmp_path / "secret.db"
+    outside.write_text("", encoding="utf-8")
+
+    primary = data_dir / "honeypot.db"
+    primary.write_text("", encoding="utf-8")
+    eval_db = data_dir / "eval.db"
+    eval_db.write_text("", encoding="utf-8")
+    (data_dir / "notes.txt").write_text("ignore", encoding="utf-8")
+    (data_dir / "dir.db").mkdir()
+    (data_dir / "escape.db").symlink_to(outside)
+
+    allowed = list_allowed_databases(data_dir=data_dir, configured_db=str(primary))
+    names = [p.name for p in allowed]
+    assert names == ["honeypot.db", "eval.db"]
+
+    with pytest.raises(ValueError, match="allowlist"):
+        resolve_selected_db("/etc/passwd", allowed)
 
