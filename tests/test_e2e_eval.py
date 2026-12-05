@@ -243,18 +243,19 @@ def test_evaluate_dataset_validation_and_base_url_mode(
     with pytest.raises(FileNotFoundError, match="Database file not found"):
         evaluate_dataset(base_url="http://localhost:8000", db_path=tmp_path / "missing.db")
 
-    # Exercise the live base_url httpx.Client path backed by an in-memory ASGI app.
-    import httpx
+    # Exercise the live base_url HTTP client path backed by an in-memory ASGI app.
     from fastapi.testclient import TestClient
     from honeypot.server import create_app
+    from scripts.evaluate import _load_http_client_module
 
+    http_client = _load_http_client_module()
     live_db = tmp_path / "live.db"
     app = create_app(config_path="config/endpoints.yaml", db_path=live_db, trust_xff=True)
 
     def _test_client_factory(*args, **kwargs):
         return TestClient(app, base_url=kwargs.get("base_url", "http://honeypot.local"))
 
-    monkeypatch.setattr(httpx, "Client", _test_client_factory)
+    monkeypatch.setattr(http_client, "Client", _test_client_factory)
 
     mini_dataset = tmp_path / "mini.json"
     mini_dataset.write_text(

@@ -84,6 +84,15 @@ def _validate_cases(cases: Any) -> list[dict[str, Any]]:
     return cases
 
 
+def _load_http_client_module() -> Any:
+    """Return httpx2 (preferred by dev dependencies) or fall back to httpx."""
+    try:
+        import httpx2 as http_client
+    except ModuleNotFoundError:  # pragma: no cover
+        import httpx as http_client
+    return http_client
+
+
 def _send_case_request(
     client: Any,
     case: dict[str, Any],
@@ -259,9 +268,9 @@ def evaluate_dataset(
             for case in cases:
                 _send_case_request(client, case, run_id)
         else:
-            import httpx
+            http_client = _load_http_client_module()
 
-            with httpx.Client(base_url=base_url, timeout=10.0) as client:
+            with http_client.Client(base_url=base_url, timeout=10.0) as client:
                 for case in cases:
                     _send_case_request(client, case, run_id)
         elapsed = time.perf_counter() - start
@@ -356,9 +365,9 @@ def run_stress_benchmark(
                 if app is not None:
                     client = TestClient(app)
                 else:
-                    import httpx
+                    http_client = _load_http_client_module()
 
-                    client = httpx.Client(base_url=str(base_url), timeout=10.0)
+                    client = http_client.Client(base_url=str(base_url), timeout=10.0)
                 thread_local.client = client
                 with clients_lock:
                     created_clients.append(client)
