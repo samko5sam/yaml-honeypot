@@ -130,9 +130,49 @@ class RequestStore:
                 )
         return request_id
 
-    def fetch_logs(self, limit: int | None = None) -> list[dict[str, Any]]:
+    @staticmethod
+    def _normalize_utc(dt: datetime) -> datetime:
+        """Convert naive or offset datetimes into UTC."""
+        if dt.tzinfo is None:
+            return dt.replace(tzinfo=timezone.utc)
+        return dt.astimezone(timezone.utc)
+
+    @classmethod
+    def _build_time_filter(
+        cls,
+        start_time: datetime | None,
+        end_time: datetime | None,
+    ) -> tuple[str, list[str]]:
+        """Build a parameterized WHERE clause for r.timestamp bounds."""
+        start_utc = cls._normalize_utc(start_time) if start_time is not None else None
+        end_utc = cls._normalize_utc(end_time) if end_time is not None else None
+        if start_utc is not None and end_utc is not None and start_utc > end_utc:
+            raise ValueError("start_time must be <= end_time")
+
+        clauses: list[str] = []
+        params: list[str] = []
+        if start_utc is not None:
+            clauses.append("r.timestamp >= ?")
+            params.append(start_utc.isoformat())
+        if end_utc is not None:
+            clauses.append("r.timestamp <= ?")
+            params.append(end_utc.isoformat())
+
+        where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        return where_sql, params
+
+    def fetch_logs(
+        self,
+        limit: int | None = None,
+        start_time: datetime | None = None,
+        end_time: datetime | None = None,
+    ) -> list[dict[str, Any]]:
         """Fetch request logs joined with aggregated detection labels."""
-        query = """
+        if limit is not None and limit <= 0:
+            raise ValueError("limit must be > 0")
+
+        where_sql, time_params = self._build_time_filter(start_time, end_time)
+        query = f"""
             SELECT
                 r.id,
                 r.timestamp,
@@ -148,16 +188,17 @@ class RequestStore:
                 CASE WHEN COUNT(d.id) > 0 THEN 1 ELSE 0 END AS is_suspicious
             FROM requests r
             LEFT JOIN detections d ON d.request_id = r.id
+            {where_sql}
             GROUP BY r.id
             ORDER BY r.id DESC
         """
-        params: tuple[Any, ...] = ()
+        params: list[Any] = list(time_params)
         if limit is not None:
             query += " LIMIT ?"
-            params = (limit,)
+            params.append(limit)
 
         with closing(self._connect()) as conn, conn:
-            rows = conn.execute(query, params).fetchall()
+            rows = conn.execute(query, tuple(params)).fetchall()
 
         return [
             {
@@ -177,44 +218,55 @@ class RequestStore:
             for row in rows
         ]
 
-    def get_endpoint_stats(self) -> list[dict[str, Any]]:
+    def get_endpoint_stats(
+        self,
+        start_time: datetime | None = None,
+        end_time: datetime | None = None,
+    ) -> list[dict[str, Any]]:
         """Return request counts and suspicious counts grouped by path and method."""
+        where_sql, params = self._build_time_filter(start_time, end_time)
+        query = f"""
+            SELECT
+                r.path,
+                r.method,
+                COUNT(DISTINCT r.id) AS total_requests,
+                COUNT(DISTINCT d.request_id) AS suspicious_requests
+            FROM requests r
+            LEFT JOIN detections d ON d.request_id = r.id
+            {where_sql}
+            GROUP BY r.path, r.method
+            ORDER BY total_requests DESC, r.path ASC
+        """
         with closing(self._connect()) as conn, conn:
-            rows = conn.execute(
-                """
-                SELECT
-                    r.path,
-                    r.method,
-                    COUNT(DISTINCT r.id) AS total_requests,
-                    COUNT(DISTINCT d.request_id) AS suspicious_requests
-                FROM requests r
-                LEFT JOIN detections d ON d.request_id = r.id
-                GROUP BY r.path, r.method
-                ORDER BY total_requests DESC, r.path ASC
-                """
-            ).fetchall()
+            rows = conn.execute(query, tuple(params)).fetchall()
         return [dict(row) for row in rows]
 
-    def get_detection_summary(self) -> dict[str, Any]:
+    def get_detection_summary(
+        self,
+        start_time: datetime | None = None,
+        end_time: datetime | None = None,
+    ) -> dict[str, Any]:
         """Return overall counts and breakdown by attack label."""
+        where_sql, params = self._build_time_filter(start_time, end_time)
+        totals_query = f"""
+            SELECT
+                COUNT(DISTINCT r.id) AS total_requests,
+                COUNT(DISTINCT d.request_id) AS suspicious_requests
+            FROM requests r
+            LEFT JOIN detections d ON d.request_id = r.id
+            {where_sql}
+        """
+        labels_query = f"""
+            SELECT d.label, COUNT(*) AS count
+            FROM detections d
+            JOIN requests r ON r.id = d.request_id
+            {where_sql}
+            GROUP BY d.label
+            ORDER BY count DESC
+        """
         with closing(self._connect()) as conn, conn:
-            totals = conn.execute(
-                """
-                SELECT
-                    COUNT(DISTINCT r.id) AS total_requests,
-                    COUNT(DISTINCT d.request_id) AS suspicious_requests
-                FROM requests r
-                LEFT JOIN detections d ON d.request_id = r.id
-                """
-            ).fetchone()
-            label_rows = conn.execute(
-                """
-                SELECT label, COUNT(*) AS count
-                FROM detections
-                GROUP BY label
-                ORDER BY count DESC
-                """
-            ).fetchall()
+            totals = conn.execute(totals_query, tuple(params)).fetchone()
+            label_rows = conn.execute(labels_query, tuple(params)).fetchall()
 
         return {
             "total_requests": int(totals["total_requests"]) if totals else 0,

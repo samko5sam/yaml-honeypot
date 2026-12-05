@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 import sqlite3
 import sys
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
@@ -19,6 +20,17 @@ from honeypot.storage import RequestStore
 
 DEFAULT_DATA_DIR = _PROJECT_ROOT / "data"
 ALLOWED_DB_SUFFIXES = {".db", ".sqlite", ".sqlite3"}
+DEFAULT_LOG_LIMIT = 5000
+TIME_RANGE_PRESETS = [
+    "最近 1 小時",
+    "最近 24 小時",
+    "最近 7 天",
+    "最近 30 天",
+    "自訂區間",
+    "全部資料",
+]
+DEFAULT_TIME_RANGE_INDEX = 2  # 最近 7 天
+TREND_GRANULARITY_OPTIONS = ["自動", "每分鐘", "每小時", "每天"]
 CSV_FORMULA_PREFIXES = ("=", "+", "-", "@")
 CSV_CONTROL_PREFIXES = ("\t", "\r")
 
@@ -73,21 +85,86 @@ def prepare_csv_bytes(df: pd.DataFrame, columns: list[str] | None = None) -> byt
     return export_df.to_csv(index=False).encode("utf-8-sig")
 
 
-def compute_trend_df(logs_df: pd.DataFrame) -> pd.DataFrame:
-    """Aggregate per-minute total and suspicious request counts."""
+def compute_trend_df(logs_df: pd.DataFrame, freq: str = "min") -> pd.DataFrame:
+    """Aggregate total and suspicious request counts by time bucket."""
+    if freq not in {"min", "h", "D"}:
+        raise ValueError(f"Unsupported trend frequency: {freq!r}")
     if logs_df.empty:
         return pd.DataFrame(columns=["total_requests", "suspicious_requests"])
     work = logs_df.copy()
     work["dt"] = pd.to_datetime(work["timestamp"], format="ISO8601", utc=True)
-    work["minute"] = work["dt"].dt.floor("min")
+    work["bucket"] = work["dt"].dt.floor(freq)
     return (
-        work.groupby("minute")
+        work.groupby("bucket")
         .agg(
             total_requests=("id", "count"),
             suspicious_requests=("is_suspicious", "sum"),
         )
         .sort_index()
     )
+
+
+def resolve_time_window(
+    preset: str,
+    custom_start: date | None = None,
+    custom_end: date | None = None,
+    now: datetime | None = None,
+) -> tuple[datetime | None, datetime | None]:
+    """Convert a dashboard time-range preset into UTC (start_time, end_time) bounds."""
+    ref_now = now or datetime.now(timezone.utc)
+    if ref_now.tzinfo is None:
+        ref_now = ref_now.replace(tzinfo=timezone.utc)
+    else:
+        ref_now = ref_now.astimezone(timezone.utc)
+
+    if preset == "最近 1 小時":
+        return ref_now - timedelta(hours=1), ref_now
+    if preset == "最近 24 小時":
+        return ref_now - timedelta(hours=24), ref_now
+    if preset == "最近 7 天":
+        return ref_now - timedelta(days=7), ref_now
+    if preset == "最近 30 天":
+        return ref_now - timedelta(days=30), ref_now
+    if preset == "全部資料":
+        return None, None
+    if preset == "自訂區間":
+        start_d = custom_start or ref_now.date()
+        end_d = custom_end or ref_now.date()
+        if start_d > end_d:
+            raise ValueError("開始日期不能晚於結束日期")
+        start_dt = datetime(start_d.year, start_d.month, start_d.day, 0, 0, 0, tzinfo=timezone.utc)
+        end_dt = datetime(
+            end_d.year, end_d.month, end_d.day, 23, 59, 59, 999999, tzinfo=timezone.utc
+        )
+        return start_dt, end_dt
+    raise ValueError(f"Unsupported time range preset: {preset!r}")
+
+
+def resolve_trend_freq(
+    granularity: str,
+    preset: str,
+    start_time: datetime | None,
+    end_time: datetime | None,
+) -> str:
+    """Resolve pandas floor frequency from user granularity or time-range preset."""
+    mapping = {"每分鐘": "min", "每小時": "h", "每天": "D"}
+    if granularity in mapping:
+        return mapping[granularity]
+    if granularity != "自動":
+        raise ValueError(f"Unsupported trend granularity: {granularity!r}")
+    if preset in {"最近 1 小時", "最近 24 小時"}:
+        return "min"
+    if preset == "最近 7 天":
+        return "h"
+    if preset in {"最近 30 天", "全部資料"}:
+        return "D"
+    if start_time is not None and end_time is not None:
+        span = end_time - start_time
+        if span <= timedelta(days=2):
+            return "min"
+        if span <= timedelta(days=14):
+            return "h"
+    return "D"
 
 
 def compute_top_ips_df(logs_df: pd.DataFrame, top_n: int = 10) -> pd.DataFrame:
@@ -252,14 +329,68 @@ def main() -> None:
         st.error(f"所選路徑不是有效的資料庫檔案：`{selected_label}`。")
         st.stop()
 
+    now_utc = datetime.now(timezone.utc)
+    t_col1, t_col2 = st.columns([2, 1])
+    with t_col1:
+        time_preset = st.selectbox(
+            "時間區間",
+            options=TIME_RANGE_PRESETS,
+            index=DEFAULT_TIME_RANGE_INDEX,
+        )
+    with t_col2:
+        trend_granularity = st.selectbox(
+            "趨勢圖粒度",
+            options=TREND_GRANULARITY_OPTIONS,
+        )
+
+    custom_start: date | None = None
+    custom_end: date | None = None
+    if time_preset == "自訂區間":
+        d_col1, d_col2 = st.columns(2)
+        with d_col1:
+            custom_start = st.date_input(
+                "開始日期 (UTC)",
+                value=now_utc.date() - timedelta(days=7),
+            )
+        with d_col2:
+            custom_end = st.date_input("結束日期 (UTC)", value=now_utc.date())
+
+    try:
+        start_time, end_time = resolve_time_window(
+            preset=time_preset,
+            custom_start=custom_start,
+            custom_end=custom_end,
+            now=now_utc,
+        )
+    except ValueError as exc:
+        st.warning(f"{exc}，請調整自訂時間區間。")
+        st.stop()
+
+    trend_freq = resolve_trend_freq(trend_granularity, time_preset, start_time, end_time)
+
     try:
         store = RequestStore(db_path)
-        summary = store.get_detection_summary()
-        endpoint_stats = store.get_endpoint_stats()
-        logs = store.fetch_logs()
+        summary = store.get_detection_summary(start_time=start_time, end_time=end_time)
+        endpoint_stats = store.get_endpoint_stats(start_time=start_time, end_time=end_time)
+        logs = store.fetch_logs(
+            limit=DEFAULT_LOG_LIMIT,
+            start_time=start_time,
+            end_time=end_time,
+        )
     except sqlite3.Error as exc:
         st.error(f"讀取 SQLite 資料庫失敗：{exc}")
         st.stop()
+
+    if start_time is not None and end_time is not None:
+        range_caption = (
+            f"查詢範圍：{start_time.strftime('%Y-%m-%d %H:%M UTC')} ～ "
+            f"{end_time.strftime('%Y-%m-%d %H:%M UTC')}"
+        )
+    else:
+        range_caption = "查詢範圍：全部歷史資料"
+    if len(logs) == DEFAULT_LOG_LIMIT:
+        range_caption += f"（明細與趨勢最多顯示最新 {DEFAULT_LOG_LIMIT} 筆）"
+    st.caption(range_caption)
 
     logs_df = pd.DataFrame(logs) if logs else pd.DataFrame()
 
@@ -303,7 +434,7 @@ def main() -> None:
     with trend_col:
         st.subheader("請求時間趨勢 (Request Trend)")
         if not logs_df.empty:
-            st.line_chart(compute_trend_df(logs_df))
+            st.line_chart(compute_trend_df(logs_df, freq=trend_freq))
         else:
             st.info("目前尚無時間趨勢資料。")
 

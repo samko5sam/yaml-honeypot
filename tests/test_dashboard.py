@@ -10,6 +10,7 @@ from __future__ import annotations
 import csv
 import io
 import json
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 
 import pandas as pd
@@ -25,6 +26,8 @@ from dashboard.app import (
     list_allowed_databases,
     prepare_csv_bytes,
     resolve_selected_db,
+    resolve_time_window,
+    resolve_trend_freq,
     sanitize_csv_cell,
 )
 from honeypot.models import RequestEvent
@@ -337,4 +340,110 @@ def test_list_allowed_databases_blocks_escapes_and_non_db_files(tmp_path: Path) 
 
     with pytest.raises(ValueError, match="allowlist"):
         resolve_selected_db("/etc/passwd", allowed)
+
+
+def test_time_window_and_granularity_helpers(tmp_path: Path) -> None:
+    """Verify time-range preset resolution, trend frequencies, and validation."""
+    now = datetime(2026, 12, 5, 10, 0, 0, tzinfo=timezone.utc)
+
+    s1, e1 = resolve_time_window("最近 1 小時", now=now)
+    assert s1 == now - timedelta(hours=1)
+    assert e1 == now
+
+    s7, e7 = resolve_time_window("最近 7 天", now=now)
+    assert s7 == now - timedelta(days=7)
+    assert e7 == now
+
+    s_all, e_all = resolve_time_window("全部資料", now=now)
+    assert s_all is None and e_all is None
+
+    sc, ec = resolve_time_window(
+        "自訂區間",
+        custom_start=date(2026, 12, 1),
+        custom_end=date(2026, 12, 3),
+        now=now,
+    )
+    assert sc == datetime(2026, 12, 1, 0, 0, 0, tzinfo=timezone.utc)
+    assert ec == datetime(2026, 12, 3, 23, 59, 59, 999999, tzinfo=timezone.utc)
+
+    with pytest.raises(ValueError, match="開始日期"):
+        resolve_time_window(
+            "自訂區間",
+            custom_start=date(2026, 12, 5),
+            custom_end=date(2026, 12, 1),
+            now=now,
+        )
+
+    assert resolve_trend_freq("自動", "最近 24 小時", None, None) == "min"
+    assert resolve_trend_freq("自動", "最近 7 天", s7, e7) == "h"
+    assert resolve_trend_freq("自動", "全部資料", None, None) == "D"
+    assert resolve_trend_freq("自動", "自訂區間", sc, ec) == "h"
+    assert resolve_trend_freq("每天", "最近 1 小時", s1, e1) == "D"
+
+    store = RequestStore(tmp_path / "trend_freq.db")
+    process_request(
+        RequestEvent(
+            timestamp=datetime(2026, 12, 5, 10, 15, tzinfo=timezone.utc),
+            client_ip="1.1.1.1",
+            method="GET",
+            path="/users",
+        ),
+        store,
+    )
+    process_request(
+        RequestEvent(
+            timestamp=datetime(2026, 12, 5, 10, 45, tzinfo=timezone.utc),
+            client_ip="1.1.1.2",
+            method="GET",
+            path="/users",
+        ),
+        store,
+    )
+    df = pd.DataFrame(store.fetch_logs())
+    assert len(compute_trend_df(df, freq="min")) == 2
+    assert len(compute_trend_df(df, freq="h")) == 1
+    assert len(compute_trend_df(df, freq="D")) == 1
+
+
+def test_streamlit_dashboard_time_range_filtering(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Dashboard defaults to 最近 7 天 and expands when switching to 全部資料."""
+    app_path = Path(__file__).resolve().parent.parent / "dashboard" / "app.py"
+    db_path = tmp_path / "history.db"
+    store = RequestStore(db_path)
+
+    now = datetime.now(timezone.utc)
+    process_request(
+        RequestEvent(
+            timestamp=now - timedelta(days=10),
+            client_ip="10.0.0.1",
+            method="GET",
+            path="/users",
+            query_params={"id": "1 OR 1=1"},
+            status_code=200,
+        ),
+        store,
+    )
+    process_request(
+        RequestEvent(
+            timestamp=now - timedelta(minutes=5),
+            client_ip="10.0.0.2",
+            method="GET",
+            path="/users",
+            status_code=200,
+        ),
+        store,
+    )
+
+    monkeypatch.setenv("HONEYPOT_DB", str(db_path))
+    at = AppTest.from_file(app_path).run()
+    assert not at.exception
+    # Default is 最近 7 天: only the recent normal request is shown
+    assert [m.value for m in at.metric] == ["1", "0", "0.0%", "1"]
+
+    time_box = next(sb for sb in at.selectbox if sb.label == "時間區間")
+    time_box.set_value("全部資料").run()
+    assert not at.exception
+    assert [m.value for m in at.metric] == ["2", "1", "50.0%", "2"]
 
