@@ -25,3 +25,8 @@ htmlcov/
 .DS_Store
 .vscode/
 .idea/
+
+# Environment variables
+.env
+.env.*
+!.env.example
