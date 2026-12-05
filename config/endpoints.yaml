@@ -1,3 +1,7 @@
+server:
+  max_body_size: 1048576  # Maximum request bpdy size in bytes (1 MiB)
+
+
 detection:
   login_path: "/login"
   login_threshold: 5

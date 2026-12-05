@@ -9,6 +9,7 @@ from honeypot.models import (
     FallbackConfig,
     DetectionConfig,
     HoneypotConfig,
+    ServerConfig
 )
 
 
@@ -50,3 +51,13 @@ def test_duplicate_endpoints_with_trailing_slash():
             EndpointConfig(path="/users", method="GET"),
             EndpointConfig(path="/users/", method="GET"),
         ])
+
+@pytest.mark.parametrize("size", [0, -1])
+def test_invalid_max_body_size(size):
+    with pytest.raises(ValidationError):
+        ServerConfig(max_body_size=size)
+
+
+def test_default_max_body_size():
+    config = HoneypotConfig()
+    assert config.server.max_body_size == 1024 * 1024

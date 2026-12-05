@@ -219,3 +219,36 @@ def test_trailing_slash_consistency(tmp_path: Path) -> None:
     assert client.post("/login/").status_code == 401
     assert client.post("/users/").status_code == 405
     assert client.get("/unknown/").status_code == 404
+
+#check body size
+
+def test_configurable_request_body_limit(tmp_path: Path) -> None:
+    custom_yaml = tmp_path / "custom.yaml"
+
+    custom_yaml.write_text(
+        """
+server:
+  max_body_size: 16
+
+endpoints:
+  - path: "/login"
+    method: "POST"
+    status_code: 401
+    response:
+      error: "Invalid credentials"
+""",
+        encoding="utf-8",
+    )
+
+    db_path = tmp_path / "body_limit.db"
+    app = create_app(config_path=custom_yaml, db_path=db_path)
+    client = TestClient(app)
+
+    # Below the configured limit
+    assert client.post("/login", content=b"x" * 15).status_code == 401
+
+    # Exactly at the configured limit
+    assert client.post("/login", content=b"x" * 16).status_code == 401
+
+    # Above the configured limit
+    assert client.post("/login", content=b"x" * 17).status_code == 413

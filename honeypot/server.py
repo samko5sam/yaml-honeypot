@@ -23,7 +23,7 @@ DEFAULT_CONFIG_PATH = _PROJECT_ROOT / "config" / "endpoints.yaml"
 DEFAULT_DB_PATH = _PROJECT_ROOT / "data" / "honeypot.db"
 
 TRUST_XFF_ENV = "HONEYPOT_TRUST_XFF"
-MAX_BODY_SIZE = 1024 * 1024  # 1 MB
+
 logger = logging.getLogger(__name__)
 
 def _env_truthy(name: str) -> bool:
@@ -102,7 +102,7 @@ def create_app(
         body_too_large = False
 
         async for chunk in request.stream():
-            if len(raw_body) + len(chunk) > MAX_BODY_SIZE:
+            if len(raw_body) + len(chunk) > config.server.max_body_size:
                 body_too_large = True
                 break
 
