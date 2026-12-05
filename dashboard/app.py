@@ -223,6 +223,7 @@ def main() -> None:
         page_title="YAML API Honeypot Dashboard",
         page_icon="🛡️",
         layout="wide",
+        initial_sidebar_state="collapsed",
     )
 
     st.title("🛡️ YAML-Driven API Honeypot — 情資儀表板")
