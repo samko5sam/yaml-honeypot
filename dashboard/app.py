@@ -66,6 +66,93 @@ def prepare_csv_bytes(df: pd.DataFrame, columns: list[str] | None = None) -> byt
     return export_df.to_csv(index=False).encode("utf-8-sig")
 
 
+def compute_trend_df(logs_df: pd.DataFrame) -> pd.DataFrame:
+    """Aggregate per-minute total and suspicious request counts."""
+    if logs_df.empty:
+        return pd.DataFrame(columns=["total_requests", "suspicious_requests"])
+    work = logs_df.copy()
+    work["dt"] = pd.to_datetime(work["timestamp"], format="ISO8601", utc=True)
+    work["minute"] = work["dt"].dt.floor("min")
+    return (
+        work.groupby("minute")
+        .agg(
+            total_requests=("id", "count"),
+            suspicious_requests=("is_suspicious", "sum"),
+        )
+        .sort_index()
+    )
+
+
+def compute_top_ips_df(logs_df: pd.DataFrame, top_n: int = 10) -> pd.DataFrame:
+    """Aggregate total and suspicious request counts by client IP."""
+    if logs_df.empty:
+        return pd.DataFrame(columns=["total_requests", "suspicious_requests"])
+    grouped = (
+        logs_df.groupby("client_ip")
+        .agg(
+            total_requests=("id", "count"),
+            suspicious_requests=("is_suspicious", "sum"),
+        )
+        .sort_values(by=["suspicious_requests", "total_requests"], ascending=[False, False])
+        .head(top_n)
+    )
+    return grouped
+
+
+def extract_available_labels(logs_df: pd.DataFrame) -> list[str]:
+    """Return sorted distinct attack labels present in logs_df."""
+    if logs_df.empty or "labels" not in logs_df.columns:
+        return []
+    labels: set[str] = set()
+    for raw in logs_df["labels"].dropna():
+        for token in str(raw).split(","):
+            cleaned = token.strip()
+            if cleaned:
+                labels.add(cleaned)
+    return sorted(labels)
+
+
+def filter_logs_df(
+    logs_df: pd.DataFrame,
+    status_filter: str = "全部請求",
+    label_filter: str = "全部類型",
+    search_query: str = "",
+) -> pd.DataFrame:
+    """Filter request logs by suspicious status, exact attack label, and keyword."""
+    if logs_df.empty:
+        return logs_df.copy()
+
+    filtered = logs_df.copy()
+    if status_filter == "僅可疑請求":
+        filtered = filtered[filtered["is_suspicious"]]
+    elif status_filter == "僅正常請求":
+        filtered = filtered[~filtered["is_suspicious"]]
+
+    if label_filter != "全部類型":
+        target = label_filter.strip()
+        filtered = filtered[
+            filtered["labels"].fillna("").map(
+                lambda s: target in {tok.strip() for tok in str(s).split(",") if tok.strip()}
+            )
+        ]
+
+    keyword = search_query.strip().lower()
+    if keyword:
+        searchable_cols = [
+            col
+            for col in ("client_ip", "path", "query_params", "headers", "body", "labels")
+            if col in filtered.columns
+        ]
+        mask = pd.Series(False, index=filtered.index)
+        for col in searchable_cols:
+            mask = mask | filtered[col].fillna("").astype(str).str.lower().str.contains(
+                keyword, regex=False
+            )
+        filtered = filtered[mask]
+
+    return filtered
+
+
 def main() -> None:
     """Render the Streamlit honeypot intelligence dashboard."""
     st.set_page_config(
@@ -96,14 +183,18 @@ def main() -> None:
         st.error(f"讀取 SQLite 資料庫失敗：{exc}")
         st.stop()
 
+    logs_df = pd.DataFrame(logs) if logs else pd.DataFrame()
+
     total_req = summary["total_requests"]
     suspicious_req = summary["suspicious_requests"]
     suspicious_rate = (suspicious_req / total_req * 100.0) if total_req > 0 else 0.0
+    unique_ips = int(logs_df["client_ip"].nunique()) if not logs_df.empty else 0
 
-    col1, col2, col3 = st.columns(3)
+    col1, col2, col3, col4 = st.columns(4)
     col1.metric("總請求數 (Total Requests)", total_req)
     col2.metric("可疑請求數 (Suspicious Requests)", suspicious_req)
     col3.metric("可疑比例 (Suspicious Rate)", f"{suspicious_rate:.1f}%")
+    col4.metric("不重複來源 IP (Unique IPs)", unique_ips)
 
     st.divider()
 
@@ -129,37 +220,48 @@ def main() -> None:
         else:
             st.info("目前尚無端點統計資料。")
 
-    st.subheader("請求時間趨勢 (Request Trend)")
-    if logs:
-        logs_df = pd.DataFrame(logs)
-        logs_df["dt"] = pd.to_datetime(logs_df["timestamp"], format="ISO8601", utc=True)
-        logs_df["minute"] = logs_df["dt"].dt.floor("min")
-        trend_df = (
-            logs_df.groupby("minute")
-            .agg(
-                total_requests=("id", "count"),
-                suspicious_requests=("is_suspicious", "sum"),
-            )
-            .sort_index()
-        )
-        st.line_chart(trend_df)
-    else:
-        logs_df = pd.DataFrame()
-        st.info("目前尚無時間趨勢資料。")
+    trend_col, ip_col = st.columns(2)
+
+    with trend_col:
+        st.subheader("請求時間趨勢 (Request Trend)")
+        if not logs_df.empty:
+            st.line_chart(compute_trend_df(logs_df))
+        else:
+            st.info("目前尚無時間趨勢資料。")
+
+    with ip_col:
+        st.subheader("熱門來源 IP (Top Client IPs)")
+        if not logs_df.empty:
+            st.bar_chart(compute_top_ips_df(logs_df))
+        else:
+            st.info("目前尚無來源 IP 統計資料。")
 
     st.divider()
     st.subheader("請求紀錄明細與 CSV 匯出")
 
     if not logs_df.empty:
-        filter_option = st.selectbox(
-            "篩選條件",
-            options=["全部請求", "僅可疑請求", "僅正常請求"],
+        f_col1, f_col2, f_col3 = st.columns(3)
+        with f_col1:
+            filter_option = st.selectbox(
+                "篩選條件",
+                options=["全部請求", "僅可疑請求", "僅正常請求"],
+            )
+        with f_col2:
+            label_options = ["全部類型", *extract_available_labels(logs_df)]
+            label_option = st.selectbox("攻擊標籤篩選", options=label_options)
+        with f_col3:
+            search_query = st.text_input(
+                "關鍵字搜尋",
+                placeholder="搜尋 IP、路徑、參數、Headers 或 Body",
+            )
+
+        filtered_df = filter_logs_df(
+            logs_df,
+            status_filter=filter_option,
+            label_filter=label_option,
+            search_query=search_query,
         )
-        filtered_df = logs_df.copy()
-        if filter_option == "僅可疑請求":
-            filtered_df = filtered_df[filtered_df["is_suspicious"]]
-        elif filter_option == "僅正常請求":
-            filtered_df = filtered_df[~filtered_df["is_suspicious"]]
+        st.caption(f"顯示 {len(filtered_df)} / {len(logs_df)} 筆紀錄")
 
         st.dataframe(filtered_df[DISPLAY_COLUMNS], width="stretch", hide_index=True)
 
