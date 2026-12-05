@@ -11,8 +11,10 @@ import pytest
 from scripts.evaluate import (
     evaluate_dataset,
     format_markdown_report,
+    format_stress_markdown_report,
     main as evaluate_main,
     report_to_dict,
+    run_stress_benchmark,
 )
 
 
@@ -309,3 +311,61 @@ def test_markdown_report_omits_category_table_when_only_normal_cases(tmp_path: P
     report = evaluate_dataset(dataset_path=normal_only)
     md = format_markdown_report(report, dataset_path=normal_only)
     assert "## Per-Category Recall" not in md
+
+
+def test_stress_benchmark_concurrent_persistence_and_cli(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Concurrent stress benchmark must log every request with zero 5xx/exceptions."""
+    with pytest.raises(ValueError, match="total_requests"):
+        run_stress_benchmark(total_requests=0)
+    with pytest.raises(ValueError, match="concurrency"):
+        run_stress_benchmark(concurrency=0)
+    with pytest.raises(ValueError, match="db_path is required"):
+        run_stress_benchmark(base_url="http://localhost:8000", db_path=None)
+
+    bench_db = tmp_path / "bench.db"
+    report = run_stress_benchmark(
+        total_requests=40,
+        concurrency=8,
+        db_path=bench_db,
+    )
+    assert report.total_requests == 40
+    assert report.total_logged == 40
+    assert report.concurrency == 8
+    assert report.success_count == 40
+    assert report.error_count == 0
+    assert report.duration_seconds > 0
+    assert report.requests_per_second > 0
+    assert report.max_latency_ms >= report.p95_latency_ms >= 0
+
+    md = format_stress_markdown_report(report)
+    assert "Honeypot Stress Benchmark Report" in md
+
+    json_out = tmp_path / "bench.json"
+    md_out = tmp_path / "bench.md"
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "scripts.evaluate",
+            "--benchmark",
+            "--total-requests",
+            "20",
+            "--concurrency",
+            "4",
+            "--db",
+            str(bench_db),
+            "--report-json",
+            str(json_out),
+            "--report-md",
+            str(md_out),
+        ],
+    )
+    evaluate_main()
+
+    parsed = json.loads(json_out.read_text(encoding="utf-8"))
+    assert parsed["total_requests"] == 20
+    assert parsed["total_logged"] == 20
+    assert parsed["error_count"] == 0
+    assert "Honeypot Stress Benchmark Report" in md_out.read_text(encoding="utf-8")

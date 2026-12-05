@@ -4,9 +4,12 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import tempfile
+import threading
 import time
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
@@ -47,6 +50,23 @@ class EvaluationReport:
     requests_per_second: float = 0.0
 
 
+@dataclass
+class StressBenchmarkReport:
+    """Throughput, latency, and persistence integrity metrics under concurrency."""
+
+    total_requests: int
+    total_logged: int
+    concurrency: int
+    success_count: int
+    error_count: int
+    duration_seconds: float
+    requests_per_second: float
+    avg_latency_ms: float
+    p95_latency_ms: float
+    max_latency_ms: float
+    status_counts: dict[int, int] = field(default_factory=dict)
+
+
 def _validate_cases(cases: Any) -> list[dict[str, Any]]:
     """Validate labeled dataset entries have non-empty unique case names."""
     if not isinstance(cases, list):
@@ -68,8 +88,9 @@ def _send_case_request(
     client: Any,
     case: dict[str, Any],
     run_id: str,
-) -> None:
-    """Send one labeled evaluation request via TestClient or httpx.Client."""
+    case_name: str | None = None,
+) -> int:
+    """Send one labeled evaluation request via TestClient or httpx.Client and return status."""
     headers: dict[str, str] = {}
     raw_headers = case.get("headers")
     if isinstance(raw_headers, dict):
@@ -83,7 +104,7 @@ def _send_case_request(
             }
         )
     headers["X-Forwarded-For"] = str(case.get("client_ip", "127.0.0.1"))
-    headers[EVAL_MARKER_HEADER] = str(case["name"])
+    headers[EVAL_MARKER_HEADER] = str(case_name if case_name is not None else case["name"])
     headers[EVAL_RUN_HEADER] = run_id
 
     request_kwargs: dict[str, Any] = {
@@ -99,7 +120,8 @@ def _send_case_request(
     elif "content" in case and case["content"] is not None:
         request_kwargs["content"] = case["content"]
 
-    client.request(**request_kwargs)
+    response = client.request(**request_kwargs)
+    return int(response.status_code)
 
 
 def _score_cases(
@@ -273,9 +295,182 @@ def evaluate_dataset(
             tmp_dir.cleanup()
 
 
-def report_to_dict(report: EvaluationReport) -> dict[str, Any]:
-    """Convert an EvaluationReport to a JSON-serializable dictionary."""
+def _count_run_logs(store: RequestStore, run_id: str) -> int:
+    """Count persisted log entries tagged with run_id."""
+    count = 0
+    for log in store.fetch_logs():
+        try:
+            parsed = json.loads(log["headers"])
+        except (TypeError, ValueError):
+            parsed = {}
+        if isinstance(parsed, dict) and parsed.get(EVAL_RUN_HEADER) == run_id:
+            count += 1
+    return count
+
+
+def run_stress_benchmark(
+    total_requests: int = 100,
+    concurrency: int = 10,
+    dataset_path: str | Path = "scripts/labeled_requests.json",
+    config_path: str | Path = "config/endpoints.yaml",
+    db_path: str | Path | None = None,
+    base_url: str | None = None,
+) -> StressBenchmarkReport:
+    """Send concurrent mixed requests to measure throughput, latency, and DB integrity."""
+    if total_requests <= 0:
+        raise ValueError("total_requests must be > 0")
+    if concurrency <= 0:
+        raise ValueError("concurrency must be > 0")
+    if base_url is not None:
+        if db_path is None:
+            raise ValueError("db_path is required when benchmarking against a live base_url")
+        if not Path(db_path).exists():
+            raise FileNotFoundError(f"Database file not found for live benchmark: {db_path}")
+
+    raw_cases = json.loads(Path(dataset_path).read_text(encoding="utf-8"))
+    cases = _validate_cases(raw_cases)
+    if not cases:
+        raise ValueError("Evaluation dataset must contain at least one case for benchmarking")
+
+    run_id = uuid.uuid4().hex
+    tmp_dir: tempfile.TemporaryDirectory[str] | None = None
+    if db_path is None:
+        tmp_dir = tempfile.TemporaryDirectory()
+        target_db = Path(tmp_dir.name) / "stress.db"
+    else:
+        target_db = Path(db_path)
+
+    try:
+        app = (
+            create_app(config_path=config_path, db_path=target_db, trust_xff=True)
+            if base_url is None
+            else None
+        )
+        thread_local = threading.local()
+        created_clients: list[Any] = []
+        clients_lock = threading.Lock()
+
+        def _get_worker_client() -> Any:
+            client = getattr(thread_local, "client", None)
+            if client is None:
+                if app is not None:
+                    client = TestClient(app)
+                else:
+                    import httpx
+
+                    client = httpx.Client(base_url=str(base_url), timeout=10.0)
+                thread_local.client = client
+                with clients_lock:
+                    created_clients.append(client)
+            return client
+
+        def _execute_one(idx: int) -> tuple[int | None, float]:
+            case = cases[idx % len(cases)]
+            client = _get_worker_client()
+            t0 = time.perf_counter()
+            try:
+                status = _send_case_request(
+                    client,
+                    case,
+                    run_id,
+                    case_name=f"stress_{idx}_{case['name']}",
+                )
+                return status, (time.perf_counter() - t0) * 1000.0
+            except Exception:
+                return None, (time.perf_counter() - t0) * 1000.0
+
+        try:
+            start = time.perf_counter()
+            with ThreadPoolExecutor(max_workers=concurrency) as pool:
+                results = list(pool.map(_execute_one, range(total_requests)))
+            elapsed = time.perf_counter() - start
+        finally:
+            for client in created_clients:
+                close_fn = getattr(client, "close", None)
+                if callable(close_fn):
+                    try:
+                        close_fn()
+                    except Exception:
+                        pass
+
+        latencies = sorted(lat for _, lat in results)
+        status_counts: dict[int, int] = {}
+        success_count = 0
+        error_count = 0
+        for status, _ in results:
+            if status is None:
+                error_count += 1
+            else:
+                status_counts[status] = status_counts.get(status, 0) + 1
+                if status >= 500:
+                    error_count += 1
+                else:
+                    success_count += 1
+
+        avg_lat = sum(latencies) / len(latencies)
+        p95_idx = min(len(latencies) - 1, max(0, math.ceil(0.95 * len(latencies)) - 1))
+        p95_lat = latencies[p95_idx]
+        max_lat = latencies[-1]
+        rps = (total_requests / elapsed) if elapsed > 0 else 0.0
+
+        store = RequestStore(target_db)
+        total_logged = _count_run_logs(store, run_id)
+
+        return StressBenchmarkReport(
+            total_requests=total_requests,
+            total_logged=total_logged,
+            concurrency=concurrency,
+            success_count=success_count,
+            error_count=error_count,
+            duration_seconds=elapsed,
+            requests_per_second=rps,
+            avg_latency_ms=avg_lat,
+            p95_latency_ms=p95_lat,
+            max_latency_ms=max_lat,
+            status_counts=dict(sorted(status_counts.items())),
+        )
+    finally:
+        if tmp_dir is not None:
+            tmp_dir.cleanup()
+
+
+def report_to_dict(report: EvaluationReport | StressBenchmarkReport) -> dict[str, Any]:
+    """Convert an evaluation or benchmark report to a JSON-serializable dict."""
     return asdict(report)
+
+
+def format_stress_markdown_report(report: StressBenchmarkReport) -> str:
+    """Format a StressBenchmarkReport as a concise Markdown summary."""
+    lines = [
+        "# Honeypot Stress Benchmark Report",
+        "",
+        "| Metric | Value |",
+        "| :--- | :--- |",
+        f"| Total Requests Sent | {report.total_requests} |",
+        f"| Total Requests Logged | {report.total_logged} |",
+        f"| Concurrency | {report.concurrency} |",
+        f"| Success (<500) | {report.success_count} |",
+        f"| Errors (Exceptions / >=500) | {report.error_count} |",
+        f"| Duration | {report.duration_seconds:.3f}s |",
+        f"| Throughput | {report.requests_per_second:.1f} req/s |",
+        f"| Avg Latency | {report.avg_latency_ms:.2f} ms |",
+        f"| P95 Latency | {report.p95_latency_ms:.2f} ms |",
+        f"| Max Latency | {report.max_latency_ms:.2f} ms |",
+    ]
+    if report.status_counts:
+        lines.extend(
+            [
+                "",
+                "## Status Code Distribution",
+                "",
+                "| Status Code | Count |",
+                "| ---: | ---: |",
+            ]
+        )
+        for code, count in report.status_counts.items():
+            lines.append(f"| {code} | {count} |")
+    lines.append("")
+    return "\n".join(lines)
 
 
 def format_markdown_report(
@@ -353,7 +548,59 @@ def main() -> None:
     )
     parser.add_argument("--report-json", default=None, help="Optional path to write JSON report.")
     parser.add_argument("--report-md", default=None, help="Optional path to write Markdown report.")
+    parser.add_argument(
+        "--benchmark",
+        action="store_true",
+        help="Run concurrent stress benchmark instead of single-pass accuracy eval.",
+    )
+    parser.add_argument(
+        "--total-requests",
+        type=int,
+        default=100,
+        help="Total requests to send in --benchmark mode.",
+    )
+    parser.add_argument(
+        "--concurrency",
+        type=int,
+        default=10,
+        help="Concurrent worker threads in --benchmark mode.",
+    )
     args = parser.parse_args()
+
+    if args.benchmark:
+        bench = run_stress_benchmark(
+            total_requests=args.total_requests,
+            concurrency=args.concurrency,
+            dataset_path=args.dataset,
+            config_path=args.config,
+            db_path=args.db,
+            base_url=args.base_url,
+        )
+        print(
+            f"Benchmark: sent={bench.total_requests}, logged={bench.total_logged}, "
+            f"concurrency={bench.concurrency}"
+        )
+        print(
+            f"Success={bench.success_count}, Errors={bench.error_count}, "
+            f"Duration={bench.duration_seconds:.3f}s, Throughput={bench.requests_per_second:.1f} req/s"
+        )
+        print(
+            f"Latency (ms): avg={bench.avg_latency_ms:.2f}, "
+            f"p95={bench.p95_latency_ms:.2f}, max={bench.max_latency_ms:.2f}"
+        )
+        print(f"Status codes: {bench.status_counts}")
+        if args.report_json:
+            out_json = Path(args.report_json)
+            out_json.parent.mkdir(parents=True, exist_ok=True)
+            out_json.write_text(
+                json.dumps(report_to_dict(bench), indent=2, ensure_ascii=False),
+                encoding="utf-8",
+            )
+        if args.report_md:
+            out_md = Path(args.report_md)
+            out_md.parent.mkdir(parents=True, exist_ok=True)
+            out_md.write_text(format_stress_markdown_report(bench), encoding="utf-8")
+        return
 
     report = evaluate_dataset(
         dataset_path=args.dataset,
