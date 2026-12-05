@@ -8,7 +8,46 @@ services:
       HONEYPOT_DB: "${HONEYPOT_DB:-/app/data/honeypot.db}"
       HONEYPOT_TRUST_XFF: "${HONEYPOT_TRUST_XFF:-1}"
     volumes:
-      - ./config:/app/config:ro
+      - type: bind
+        source: ./config/endpoints.yaml
+        target: /app/config/endpoints.yaml
+        is_directory: false
+        content: |
+          server:
+            max_body_size: 1048576  # Maximum request body size in bytes (1 MiB)
+
+          detection:
+            login_path: "/login"
+            login_threshold: 5
+            login_window_seconds: 60
+
+          fallback:
+            status_code: 404
+            response:
+              error: "Endpoint not found"
+
+          endpoints:
+            - path: "/login"
+              method: "POST"
+              status_code: 401
+              response:
+                error: "Invalid credentials"
+            - path: "/users"
+              method: "GET"
+              status_code: 200
+              response:
+                users:
+                  - id: 1
+                    username: "alice"
+                    role: "user"
+                  - id: 2
+                    username: "bob"
+                    role: "editor"
+            - path: "/admin"
+              method: "GET"
+              status_code: 403
+              response:
+                error: "Forbidden: admin token required"
       - honeypot_data:/app/data
     command: ["uvicorn", "honeypot.server:app", "--host", "0.0.0.0", "--port", "8000"]
     healthcheck:
@@ -55,8 +94,22 @@ services:
     environment:
       DASHBOARD_USER: "${DASHBOARD_USER}"
       DASHBOARD_PASSWORD_HASH: "${DASHBOARD_PASSWORD_HASH}"
-    volumes:
-      - ./deploy/Caddyfile:/etc/caddy/Caddyfile:ro
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - |
+        if ! printenv DASHBOARD_USER | grep -q . || ! printenv DASHBOARD_PASSWORD_HASH | grep -q .; then
+          echo "ERROR: DASHBOARD_USER and DASHBOARD_PASSWORD_HASH must be set" >&2
+          exit 1
+        fi
+        cat <<'EOF' > /etc/caddy/Caddyfile
+        :80 {
+          basic_auth {
+            {env.DASHBOARD_USER} {env.DASHBOARD_PASSWORD_HASH}
+          }
+          reverse_proxy dashboard:8501
+        }
+        EOF
+        exec caddy run --config /etc/caddy/Caddyfile --adapter caddyfile
     depends_on:
       dashboard:
         condition: service_healthy

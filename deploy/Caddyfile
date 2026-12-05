@@ -1,6 +1,0 @@
-:80 {
-	basic_auth {
-		{$DASHBOARD_USER} {$DASHBOARD_PASSWORD_HASH}
-	}
-	reverse_proxy dashboard:8501
-}
