@@ -3,6 +3,8 @@
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
+import pytest
+
 from honeypot.detector import analyze_request
 from honeypot.models import DetectionConfig, RequestEvent
 from honeypot.storage import RequestStore, process_request
@@ -78,3 +80,72 @@ def test_brute_force_threshold_and_window(tmp_path: Path) -> None:
     assert summary["total_requests"] == 4
     assert summary["suspicious_requests"] == 1
     assert summary["by_label"]["brute_force"] == 1
+
+
+def test_storage_time_range_filtering(tmp_path: Path) -> None:
+    """RequestStore queries must support parameterized start_time and end_time bounds."""
+    store = RequestStore(tmp_path / "timerange.db")
+    t_old = datetime(2026, 1, 1, 12, 0, 0, tzinfo=timezone.utc)
+    t_mid = datetime(2026, 6, 1, 12, 0, 0, tzinfo=timezone.utc)
+    t_new = datetime(2026, 12, 1, 12, 0, 0, tzinfo=timezone.utc)
+
+    process_request(
+        RequestEvent(
+            timestamp=t_old,
+            client_ip="10.0.0.1",
+            method="GET",
+            path="/users",
+            query_params={"id": "1 OR 1=1"},
+            status_code=200,
+        ),
+        store,
+    )
+    process_request(
+        RequestEvent(
+            timestamp=t_mid,
+            client_ip="10.0.0.2",
+            method="GET",
+            path="/admin",
+            query_params={"file": "../../etc/passwd"},
+            status_code=403,
+        ),
+        store,
+    )
+    process_request(
+        RequestEvent(
+            timestamp=t_new,
+            client_ip="10.0.0.3",
+            method="GET",
+            path="/users",
+            status_code=200,
+        ),
+        store,
+    )
+
+    # All records
+    assert len(store.fetch_logs()) == 3
+
+    # Start bound only (naive datetime treated as UTC)
+    mid_naive = datetime(2026, 6, 1, 0, 0, 0)
+    recent_logs = store.fetch_logs(start_time=mid_naive)
+    assert len(recent_logs) == 2
+    assert {row["client_ip"] for row in recent_logs} == {"10.0.0.2", "10.0.0.3"}
+
+    # Bounded window matching only t_mid
+    win_start = datetime(2026, 5, 1, 0, 0, 0, tzinfo=timezone.utc)
+    win_end = datetime(2026, 7, 1, 0, 0, 0, tzinfo=timezone.utc)
+    summary = store.get_detection_summary(start_time=win_start, end_time=win_end)
+    assert summary["total_requests"] == 1
+    assert summary["suspicious_requests"] == 1
+    assert summary["by_label"] == {"path_traversal": 1}
+
+    ep_stats = store.get_endpoint_stats(start_time=win_start, end_time=win_end)
+    assert len(ep_stats) == 1
+    assert ep_stats[0]["path"] == "/admin"
+    assert ep_stats[0]["suspicious_requests"] == 1
+
+    # Invalid bounds / limits rejected
+    with pytest.raises(ValueError, match="start_time"):
+        store.fetch_logs(start_time=t_new, end_time=t_old)
+    with pytest.raises(ValueError, match="limit"):
+        store.fetch_logs(limit=0)
