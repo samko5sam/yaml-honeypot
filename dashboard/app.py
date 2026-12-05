@@ -3,123 +3,356 @@
 from __future__ import annotations
 
 import os
+import sqlite3
+import sys
 from pathlib import Path
+from typing import Any
 
 import pandas as pd
 import streamlit as st
 
+_PROJECT_ROOT = Path(__file__).resolve().parent.parent
+if str(_PROJECT_ROOT) not in sys.path:
+    sys.path.insert(0, str(_PROJECT_ROOT))
+
 from honeypot.storage import RequestStore
 
-st.set_page_config(
-    page_title="YAML API Honeypot Dashboard",
-    page_icon="🛡️",
-    layout="wide",
-)
+DEFAULT_DATA_DIR = _PROJECT_ROOT / "data"
+ALLOWED_DB_SUFFIXES = {".db", ".sqlite", ".sqlite3"}
+CSV_FORMULA_PREFIXES = ("=", "+", "-", "@")
+CSV_CONTROL_PREFIXES = ("\t", "\r")
 
-st.title("🛡️ YAML-Driven API Honeypot — 情資儀表板")
+DISPLAY_COLUMNS = [
+    "id",
+    "timestamp",
+    "client_ip",
+    "method",
+    "path",
+    "status_code",
+    "is_defined_endpoint",
+    "is_suspicious",
+    "labels",
+    "query_params",
+    "headers",
+    "body",
+]
 
-default_db = os.environ.get("HONEYPOT_DB", "data/honeypot.db")
-with st.sidebar:
-    st.header("設定")
-    db_path = st.text_input("SQLite 資料庫路徑", value=default_db)
-    if st.button("重新整理資料"):
-        st.rerun()
 
-if not Path(db_path).exists():
-    st.warning(f"找不到資料庫檔案：`{db_path}`。請先啟動蜜罐伺服器並發送測試請求。")
-    st.stop()
+def sanitize_csv_cell(value: Any) -> Any:
+    """Prefix spreadsheet formula triggers so exported CSV cannot execute formulas."""
+    if value is None:
+        return value
+    if isinstance(value, str):
+        stripped = value.lstrip()
+        if (
+            value.startswith(CSV_FORMULA_PREFIXES)
+            or value.startswith(CSV_CONTROL_PREFIXES)
+            or stripped.startswith(CSV_FORMULA_PREFIXES)
+        ):
+            return f"'{value}"
+        return value
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        text = str(value)
+        if text.startswith("-"):
+            return f"'{text}"
+    return value
 
-store = RequestStore(db_path)
-summary = store.get_detection_summary()
-endpoint_stats = store.get_endpoint_stats()
-logs = store.fetch_logs()
 
-total_req = summary["total_requests"]
-suspicious_req = summary["suspicious_requests"]
-suspicious_rate = (suspicious_req / total_req * 100.0) if total_req > 0 else 0.0
+def sanitize_dataframe_for_csv(df: pd.DataFrame) -> pd.DataFrame:
+    """Return a copy of df with every cell neutralized against CSV injection."""
+    sanitized = df.copy()
+    for col in sanitized.columns:
+        sanitized[col] = sanitized[col].map(sanitize_csv_cell)
+    return sanitized
 
-col1, col2, col3 = st.columns(3)
-col1.metric("總請求數 (Total Requests)", total_req)
-col2.metric("可疑請求數 (Suspicious Requests)", suspicious_req)
-col3.metric("可疑比例 (Suspicious Rate)", f"{suspicious_rate:.1f}%")
 
-st.divider()
+def prepare_csv_bytes(df: pd.DataFrame, columns: list[str] | None = None) -> bytes:
+    """Serialize DataFrame columns to UTF-8 BOM CSV bytes with formula protection."""
+    selected = df[columns] if columns is not None else df
+    export_df = sanitize_dataframe_for_csv(selected)
+    return export_df.to_csv(index=False).encode("utf-8-sig")
 
-left_col, right_col = st.columns(2)
 
-with left_col:
-    st.subheader("攻擊分類統計 (Attack Categories)")
-    by_label = summary["by_label"]
-    if by_label:
-        label_df = pd.DataFrame(
-            [{"攻擊類型": k, "偵測次數": v} for k, v in by_label.items()]
-        ).set_index("攻擊類型")
-        st.bar_chart(label_df)
-    else:
-        st.info("目前尚無偵測到的攻擊紀錄。")
-
-with right_col:
-    st.subheader("熱門探測路徑 (Top Targeted Endpoints)")
-    if endpoint_stats:
-        ep_df = pd.DataFrame(endpoint_stats)
-        ep_df["endpoint"] = ep_df["method"] + " " + ep_df["path"]
-        st.bar_chart(ep_df.set_index("endpoint")[["total_requests", "suspicious_requests"]])
-    else:
-        st.info("目前尚無端點統計資料。")
-
-st.subheader("請求時間趨勢 (Request Trend)")
-if logs:
-    logs_df = pd.DataFrame(logs)
-    logs_df["dt"] = pd.to_datetime(logs_df["timestamp"], format="ISO8601", utc=True)
-    logs_df["minute"] = logs_df["dt"].dt.floor("min")
-    trend_df = (
-        logs_df.groupby("minute")
+def compute_trend_df(logs_df: pd.DataFrame) -> pd.DataFrame:
+    """Aggregate per-minute total and suspicious request counts."""
+    if logs_df.empty:
+        return pd.DataFrame(columns=["total_requests", "suspicious_requests"])
+    work = logs_df.copy()
+    work["dt"] = pd.to_datetime(work["timestamp"], format="ISO8601", utc=True)
+    work["minute"] = work["dt"].dt.floor("min")
+    return (
+        work.groupby("minute")
         .agg(
             total_requests=("id", "count"),
             suspicious_requests=("is_suspicious", "sum"),
         )
         .sort_index()
     )
-    st.line_chart(trend_df)
-else:
-    logs_df = pd.DataFrame()
-    st.info("目前尚無時間趨勢資料。")
 
-st.divider()
-st.subheader("請求紀錄明細與 CSV 匯出")
 
-if not logs_df.empty:
-    filter_option = st.selectbox(
-        "篩選條件",
-        options=["全部請求", "僅可疑請求", "僅正常請求"],
+def compute_top_ips_df(logs_df: pd.DataFrame, top_n: int = 10) -> pd.DataFrame:
+    """Aggregate total and suspicious request counts by client IP."""
+    if logs_df.empty:
+        return pd.DataFrame(columns=["total_requests", "suspicious_requests"])
+    grouped = (
+        logs_df.groupby("client_ip")
+        .agg(
+            total_requests=("id", "count"),
+            suspicious_requests=("is_suspicious", "sum"),
+        )
+        .sort_values(by=["suspicious_requests", "total_requests"], ascending=[False, False])
+        .head(top_n)
     )
-    filtered_df = logs_df.copy()
-    if filter_option == "僅可疑請求":
-        filtered_df = filtered_df[filtered_df["is_suspicious"]]
-    elif filter_option == "僅正常請求":
-        filtered_df = filtered_df[~filtered_df["is_suspicious"]]
+    return grouped
 
-    display_cols = [
-        "id",
-        "timestamp",
-        "client_ip",
-        "method",
-        "path",
-        "status_code",
-        "is_defined_endpoint",
-        "is_suspicious",
-        "labels",
-        "query_params",
-        "body",
-    ]
-    st.dataframe(filtered_df[display_cols], use_container_width=True, hide_index=True)
 
-    csv_bytes = filtered_df[display_cols].to_csv(index=False).encode("utf-8-sig")
-    st.download_button(
-        label="下載 CSV 摘要",
-        data=csv_bytes,
-        file_name="honeypot_logs.csv",
-        mime="text/csv",
+def extract_available_labels(logs_df: pd.DataFrame) -> list[str]:
+    """Return sorted distinct attack labels present in logs_df."""
+    if logs_df.empty or "labels" not in logs_df.columns:
+        return []
+    labels: set[str] = set()
+    for raw in logs_df["labels"].dropna():
+        for token in str(raw).split(","):
+            cleaned = token.strip()
+            if cleaned:
+                labels.add(cleaned)
+    return sorted(labels)
+
+
+def filter_logs_df(
+    logs_df: pd.DataFrame,
+    status_filter: str = "全部請求",
+    label_filter: str = "全部類型",
+    search_query: str = "",
+) -> pd.DataFrame:
+    """Filter request logs by suspicious status, exact attack label, and keyword."""
+    if logs_df.empty:
+        return logs_df.copy()
+
+    filtered = logs_df.copy()
+    if status_filter == "僅可疑請求":
+        filtered = filtered[filtered["is_suspicious"]]
+    elif status_filter == "僅正常請求":
+        filtered = filtered[~filtered["is_suspicious"]]
+
+    if label_filter != "全部類型":
+        target = label_filter.strip()
+        filtered = filtered[
+            filtered["labels"].fillna("").map(
+                lambda s: target in {tok.strip() for tok in str(s).split(",") if tok.strip()}
+            )
+        ]
+
+    keyword = search_query.strip().lower()
+    if keyword:
+        searchable_cols = [
+            col
+            for col in ("client_ip", "path", "query_params", "headers", "body", "labels")
+            if col in filtered.columns
+        ]
+        mask = pd.Series(False, index=filtered.index)
+        for col in searchable_cols:
+            mask = mask | filtered[col].fillna("").astype(str).str.lower().str.contains(
+                keyword, regex=False
+            )
+        filtered = filtered[mask]
+
+    return filtered
+
+
+def _format_db_label(path: Path) -> str:
+    """Format a DB path concisely relative to project root when possible."""
+    try:
+        return str(path.resolve().relative_to(_PROJECT_ROOT.resolve()))
+    except ValueError:
+        return str(path)
+
+
+def list_allowed_databases(
+    data_dir: Path = DEFAULT_DATA_DIR,
+    configured_db: str | None = None,
+) -> list[Path]:
+    """Return allowlisted SQLite database paths from configured_db and data_dir.
+
+    Only regular database files resolving inside data_dir (no symlink escapes)
+    plus the operator-configured HONEYPOT_DB path are permitted.
+    """
+    candidates: list[Path] = []
+    seen_resolved: set[Path] = set()
+
+    env_db = (configured_db or "").strip()
+    primary = Path(env_db) if env_db else (data_dir / "honeypot.db")
+    if not primary.is_absolute():
+        primary = _PROJECT_ROOT / primary
+    primary_resolved = primary.resolve()
+    candidates.append(primary)
+    seen_resolved.add(primary_resolved)
+
+    if data_dir.exists() and data_dir.is_dir():
+        data_dir_resolved = data_dir.resolve()
+        for entry in sorted(data_dir.iterdir()):
+            if entry.suffix.lower() not in ALLOWED_DB_SUFFIXES:
+                continue
+            try:
+                resolved = entry.resolve()
+            except OSError:
+                continue
+            # Block symlinks inside data_dir that escape to arbitrary host paths.
+            if not resolved.is_relative_to(data_dir_resolved):
+                continue
+            if not resolved.is_file():
+                continue
+            if resolved not in seen_resolved:
+                candidates.append(entry)
+                seen_resolved.add(resolved)
+
+    return candidates
+
+
+def resolve_selected_db(selected_label: str, allowed_paths: list[Path]) -> Path:
+    """Resolve a user-selected label back to an allowlisted Path."""
+    mapping = {_format_db_label(p): p for p in allowed_paths}
+    if selected_label not in mapping:
+        raise ValueError(f"Database selection is not in the allowlist: {selected_label!r}")
+    return mapping[selected_label]
+
+
+def main() -> None:
+    """Render the Streamlit honeypot intelligence dashboard."""
+    st.set_page_config(
+        page_title="YAML API Honeypot Dashboard",
+        page_icon="🛡️",
+        layout="wide",
+        initial_sidebar_state="collapsed",
     )
-else:
-    st.info("尚無請求紀錄可顯示或匯出。")
+
+    st.title("🛡️ YAML-Driven API Honeypot — 情資儀表板")
+
+    configured_db = os.environ.get("HONEYPOT_DB", "data/honeypot.db")
+    allowed_dbs = list_allowed_databases(
+        data_dir=DEFAULT_DATA_DIR,
+        configured_db=configured_db,
+    )
+    db_labels = [_format_db_label(p) for p in allowed_dbs]
+
+    with st.sidebar:
+        st.header("設定")
+        selected_label = st.selectbox(
+            "選擇資料庫（僅限 data/ 與系統設定）",
+            options=db_labels,
+        )
+        if st.button("重新整理資料"):
+            st.rerun()
+
+    db_path = resolve_selected_db(selected_label, allowed_dbs)
+    if not db_path.exists():
+        st.warning(f"找不到資料庫檔案：`{selected_label}`。請先啟動蜜罐伺服器並發送測試請求。")
+        st.stop()
+    if not db_path.is_file():
+        st.error(f"所選路徑不是有效的資料庫檔案：`{selected_label}`。")
+        st.stop()
+
+    try:
+        store = RequestStore(db_path)
+        summary = store.get_detection_summary()
+        endpoint_stats = store.get_endpoint_stats()
+        logs = store.fetch_logs()
+    except sqlite3.Error as exc:
+        st.error(f"讀取 SQLite 資料庫失敗：{exc}")
+        st.stop()
+
+    logs_df = pd.DataFrame(logs) if logs else pd.DataFrame()
+
+    total_req = summary["total_requests"]
+    suspicious_req = summary["suspicious_requests"]
+    suspicious_rate = (suspicious_req / total_req * 100.0) if total_req > 0 else 0.0
+    unique_ips = int(logs_df["client_ip"].nunique()) if not logs_df.empty else 0
+
+    col1, col2, col3, col4 = st.columns(4)
+    col1.metric("總請求數 (Total Requests)", total_req)
+    col2.metric("可疑請求數 (Suspicious Requests)", suspicious_req)
+    col3.metric("可疑比例 (Suspicious Rate)", f"{suspicious_rate:.1f}%")
+    col4.metric("不重複來源 IP (Unique IPs)", unique_ips)
+
+    st.divider()
+
+    left_col, right_col = st.columns(2)
+
+    with left_col:
+        st.subheader("攻擊分類統計 (Attack Categories)")
+        by_label = summary["by_label"]
+        if by_label:
+            label_df = pd.DataFrame(
+                [{"攻擊類型": k, "偵測次數": v} for k, v in by_label.items()]
+            ).set_index("攻擊類型")
+            st.bar_chart(label_df)
+        else:
+            st.info("目前尚無偵測到的攻擊紀錄。")
+
+    with right_col:
+        st.subheader("熱門探測路徑 (Top Targeted Endpoints)")
+        if endpoint_stats:
+            ep_df = pd.DataFrame(endpoint_stats)
+            ep_df["endpoint"] = ep_df["method"] + " " + ep_df["path"]
+            st.bar_chart(ep_df.set_index("endpoint")[["total_requests", "suspicious_requests"]])
+        else:
+            st.info("目前尚無端點統計資料。")
+
+    trend_col, ip_col = st.columns(2)
+
+    with trend_col:
+        st.subheader("請求時間趨勢 (Request Trend)")
+        if not logs_df.empty:
+            st.line_chart(compute_trend_df(logs_df))
+        else:
+            st.info("目前尚無時間趨勢資料。")
+
+    with ip_col:
+        st.subheader("熱門來源 IP (Top Client IPs)")
+        if not logs_df.empty:
+            st.bar_chart(compute_top_ips_df(logs_df))
+        else:
+            st.info("目前尚無來源 IP 統計資料。")
+
+    st.divider()
+    st.subheader("請求紀錄明細與 CSV 匯出")
+
+    if not logs_df.empty:
+        f_col1, f_col2, f_col3 = st.columns(3)
+        with f_col1:
+            filter_option = st.selectbox(
+                "篩選條件",
+                options=["全部請求", "僅可疑請求", "僅正常請求"],
+            )
+        with f_col2:
+            label_options = ["全部類型", *extract_available_labels(logs_df)]
+            label_option = st.selectbox("攻擊標籤篩選", options=label_options)
+        with f_col3:
+            search_query = st.text_input(
+                "關鍵字搜尋",
+                placeholder="搜尋 IP、路徑、參數、Headers 或 Body",
+            )
+
+        filtered_df = filter_logs_df(
+            logs_df,
+            status_filter=filter_option,
+            label_filter=label_option,
+            search_query=search_query,
+        )
+        st.caption(f"顯示 {len(filtered_df)} / {len(logs_df)} 筆紀錄")
+
+        st.dataframe(filtered_df[DISPLAY_COLUMNS], width="stretch", hide_index=True)
+
+        csv_bytes = prepare_csv_bytes(filtered_df, DISPLAY_COLUMNS)
+        st.download_button(
+            label="下載 CSV 摘要",
+            data=csv_bytes,
+            file_name="honeypot_logs.csv",
+            mime="text/csv",
+        )
+    else:
+        st.info("尚無請求紀錄可顯示或匯出。")
+
+
+if __name__ == "__main__":
+    main()

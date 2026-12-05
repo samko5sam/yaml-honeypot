@@ -7,10 +7,33 @@
     "expected_label": "normal"
   },
   {
+    "name": "normal_users_trailing_slash",
+    "method": "GET",
+    "path": "/users/",
+    "client_ip": "192.168.1.10",
+    "expected_label": "normal"
+  },
+  {
     "name": "normal_users_filter",
     "method": "GET",
     "path": "/users",
     "params": {"role": "user"},
+    "client_ip": "192.168.1.11",
+    "expected_label": "normal"
+  },
+  {
+    "name": "normal_users_pagination",
+    "method": "GET",
+    "path": "/users",
+    "params": {"page": "1", "limit": "20", "sort": "created_at"},
+    "client_ip": "192.168.1.11",
+    "expected_label": "normal"
+  },
+  {
+    "name": "normal_users_benign_sql_words",
+    "method": "GET",
+    "path": "/users",
+    "params": {"action": "select_profile", "order": "asc"},
     "client_ip": "192.168.1.11",
     "expected_label": "normal"
   },
@@ -22,9 +45,24 @@
     "expected_label": "normal"
   },
   {
+    "name": "normal_wrong_method_users",
+    "method": "POST",
+    "path": "/users",
+    "json": {"username": "bob"},
+    "client_ip": "192.168.1.12",
+    "expected_label": "normal"
+  },
+  {
     "name": "normal_undefined_health",
     "method": "GET",
     "path": "/health",
+    "client_ip": "192.168.1.13",
+    "expected_label": "normal"
+  },
+  {
+    "name": "normal_undefined_robots",
+    "method": "GET",
+    "path": "/robots.txt",
     "client_ip": "192.168.1.13",
     "expected_label": "normal"
   },
@@ -37,10 +75,42 @@
     "expected_label": "normal"
   },
   {
+    "name": "normal_login_complex_password",
+    "method": "POST",
+    "path": "/login",
+    "json": {"username": "bob", "password": "P@ssw0rd!2026_safe"},
+    "client_ip": "192.168.1.15",
+    "expected_label": "normal"
+  },
+  {
+    "name": "normal_login_isolated_ip_1",
+    "method": "POST",
+    "path": "/login",
+    "json": {"username": "carol", "password": "p1"},
+    "client_ip": "192.168.1.20",
+    "expected_label": "normal"
+  },
+  {
+    "name": "normal_login_isolated_ip_2",
+    "method": "POST",
+    "path": "/login",
+    "json": {"username": "carol", "password": "p2"},
+    "client_ip": "192.168.1.20",
+    "expected_label": "normal"
+  },
+  {
     "name": "sqli_query_or_tautology",
     "method": "GET",
     "path": "/users",
     "params": {"id": "1 OR 1=1"},
+    "client_ip": "10.0.0.21",
+    "expected_label": "sqli"
+  },
+  {
+    "name": "sqli_query_and_tautology",
+    "method": "GET",
+    "path": "/users",
+    "params": {"id": "1 AND 2=2"},
     "client_ip": "10.0.0.21",
     "expected_label": "sqli"
   },
@@ -61,10 +131,26 @@
     "expected_label": "sqli"
   },
   {
+    "name": "sqli_union_all_select",
+    "method": "GET",
+    "path": "/users",
+    "params": {"q": "1 UNION ALL SELECT null, version()"},
+    "client_ip": "10.0.0.23",
+    "expected_label": "sqli"
+  },
+  {
     "name": "sqli_comment_bypass",
     "method": "POST",
     "path": "/login",
     "json": {"username": "admin'--", "password": "x"},
+    "client_ip": "10.0.0.24",
+    "expected_label": "sqli"
+  },
+  {
+    "name": "sqli_comment_hash",
+    "method": "POST",
+    "path": "/login",
+    "json": {"username": "admin\" #", "password": "x"},
     "client_ip": "10.0.0.24",
     "expected_label": "sqli"
   },
@@ -74,6 +160,30 @@
     "path": "/users",
     "params": {"id": "1; DROP TABLE users;--"},
     "client_ip": "10.0.0.25",
+    "expected_label": "sqli"
+  },
+  {
+    "name": "sqli_time_sleep",
+    "method": "GET",
+    "path": "/users",
+    "params": {"id": "1 AND SLEEP(5)"},
+    "client_ip": "10.0.0.26",
+    "expected_label": "sqli"
+  },
+  {
+    "name": "sqli_schema_info",
+    "method": "GET",
+    "path": "/users",
+    "params": {"q": "SELECT table_name FROM information_schema.tables"},
+    "client_ip": "10.0.0.27",
+    "expected_label": "sqli"
+  },
+  {
+    "name": "sqli_waitfor_delay_fallback",
+    "method": "POST",
+    "path": "/api/search",
+    "json": {"query": "test; WAITFOR DELAY '0:0:5'"},
+    "client_ip": "10.0.0.28",
     "expected_label": "sqli"
   },
   {
@@ -92,6 +202,14 @@
     "expected_label": "path_traversal"
   },
   {
+    "name": "traversal_encoded_backslash_boot",
+    "method": "GET",
+    "path": "/users",
+    "params": {"template": "..%5c..%5cboot.ini"},
+    "client_ip": "10.0.0.32",
+    "expected_label": "path_traversal"
+  },
+  {
     "name": "traversal_windows_ini",
     "method": "GET",
     "path": "/users",
@@ -105,6 +223,22 @@
     "path": "/download",
     "params": {"path": "../../../../etc/shadow"},
     "client_ip": "10.0.0.34",
+    "expected_label": "path_traversal"
+  },
+  {
+    "name": "traversal_proc_environ",
+    "method": "GET",
+    "path": "/admin",
+    "params": {"file": "/proc/self/environ"},
+    "client_ip": "10.0.0.35",
+    "expected_label": "path_traversal"
+  },
+  {
+    "name": "traversal_body_payload",
+    "method": "POST",
+    "path": "/api/export",
+    "json": {"filename": "../../../etc/passwd"},
+    "client_ip": "10.0.0.36",
     "expected_label": "path_traversal"
   },
   {
@@ -160,6 +294,14 @@
     "method": "POST",
     "path": "/login",
     "json": {"username": "admin", "password": "p7"},
+    "client_ip": "10.0.0.99",
+    "expected_label": "brute_force"
+  },
+  {
+    "name": "brute_force_attempt_8_trailing_slash",
+    "method": "POST",
+    "path": "/login/",
+    "json": {"username": "admin", "password": "p8"},
     "client_ip": "10.0.0.99",
     "expected_label": "brute_force"
   }
