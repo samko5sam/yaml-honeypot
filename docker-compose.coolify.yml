@@ -1,6 +1,6 @@
 services:
   honeypot:
-    image: ghcr.io/samko5sam/yaml-honeypot:${HONEYPOT_TAG:-latest}
+    image: ghcr.io/samko5sam/yaml-honeypot:latest
     expose:
       - "8000"
     environment:
@@ -20,7 +20,7 @@ services:
     restart: unless-stopped
 
   dashboard:
-    image: ghcr.io/samko5sam/yaml-honeypot:${HONEYPOT_TAG:-latest}
+    image: ghcr.io/samko5sam/yaml-honeypot:latest
     expose:
       - "8501"
     environment:
