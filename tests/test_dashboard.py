@@ -18,13 +18,19 @@ import pytest
 from streamlit.testing.v1 import AppTest
 
 from dashboard.app import (
+    AUTO_TIMEZONE_OPTION,
     DISPLAY_COLUMNS,
+    TIMEZONE_OPTIONS,
     compute_top_ips_df,
     compute_trend_df,
     extract_available_labels,
     filter_logs_df,
+    format_logs_timestamps,
+    format_utc_offset_label,
     list_allowed_databases,
+    parse_timezone_query_param,
     prepare_csv_bytes,
+    resolve_display_timezone,
     resolve_selected_db,
     resolve_time_window,
     resolve_trend_freq,
@@ -446,4 +452,200 @@ def test_streamlit_dashboard_time_range_filtering(
     time_box.set_value("全部資料").run()
     assert not at.exception
     assert [m.value for m in at.metric] == ["2", "1", "50.0%", "2"]
+
+
+def test_timezone_options_and_query_param_parsing() -> None:
+    """Verify full UTC-12..UTC+14 option list and strict query param parsing."""
+    assert TIMEZONE_OPTIONS[0] == AUTO_TIMEZONE_OPTION
+    assert "UTC-12" in TIMEZONE_OPTIONS
+    assert "UTC" in TIMEZONE_OPTIONS
+    assert "UTC+8" in TIMEZONE_OPTIONS
+    assert "UTC+14" in TIMEZONE_OPTIONS
+    assert len(TIMEZONE_OPTIONS) == 28
+
+    assert parse_timezone_query_param(None) == AUTO_TIMEZONE_OPTION
+    assert parse_timezone_query_param("") == AUTO_TIMEZONE_OPTION
+    assert parse_timezone_query_param("auto") == AUTO_TIMEZONE_OPTION
+    assert parse_timezone_query_param("UTC") == "UTC"
+    assert parse_timezone_query_param("UTC+0") == "UTC"
+    assert parse_timezone_query_param("UTC-0") == "UTC"
+    assert parse_timezone_query_param("UTC+8") == "UTC+8"
+    assert parse_timezone_query_param("UTC 8") == "UTC+8"
+    assert parse_timezone_query_param("utc-12") == "UTC-12"
+    assert parse_timezone_query_param("UTC+14") == "UTC+14"
+    assert parse_timezone_query_param("UTC+15") == AUTO_TIMEZONE_OPTION
+    assert parse_timezone_query_param("UTC-13") == AUTO_TIMEZONE_OPTION
+    assert parse_timezone_query_param("<script>alert(1)</script>") == AUTO_TIMEZONE_OPTION
+
+
+def test_resolve_display_timezone_and_formatting() -> None:
+    """Verify browser auto-detection, fallbacks, trend bucketing, and timestamp formatting."""
+    tz_fixed, label_fixed = resolve_display_timezone("UTC+8")
+    assert label_fixed == "UTC+8"
+    assert tz_fixed.utcoffset(None) == timedelta(hours=8)
+
+    with pytest.raises(ValueError, match="Unsupported timezone"):
+        resolve_display_timezone("UTC+99")
+
+    ref_utc = datetime(2026, 12, 5, 10, 0, tzinfo=timezone.utc)
+    tz_iana, label_iana = resolve_display_timezone(
+        AUTO_TIMEZONE_OPTION,
+        browser_timezone="Asia/Taipei",
+        browser_offset_minutes=-480,
+        now=ref_utc,
+    )
+    assert label_iana == "UTC+8 (Asia/Taipei)"
+    assert ref_utc.astimezone(tz_iana).hour == 18
+
+    # Invalid IANA falls back to browser_offset_minutes (supports half-hour offsets too).
+    tz_off, label_off = resolve_display_timezone(
+        AUTO_TIMEZONE_OPTION,
+        browser_timezone="Invalid/Zone",
+        browser_offset_minutes=-330,
+        now=ref_utc,
+    )
+    assert label_off == "UTC+5:30"
+    assert tz_off.utcoffset(None) == timedelta(hours=5, minutes=30)
+
+    # Boolean, non-finite, directory, or overlong inputs fall back safely to UTC.
+    tz_fallback, label_fallback = resolve_display_timezone(
+        AUTO_TIMEZONE_OPTION,
+        browser_timezone=None,
+        browser_offset_minutes=True,  # type: ignore[arg-type]
+    )
+    assert tz_fallback == timezone.utc
+    assert label_fallback == "UTC"
+
+    for bad_tz in ("America", "posixrules", "../etc/passwd", "a" * 300):
+        for bad_off in (float("nan"), float("inf"), float("-inf")):
+            tz_bad, label_bad = resolve_display_timezone(
+                AUTO_TIMEZONE_OPTION,
+                browser_timezone=bad_tz,
+                browser_offset_minutes=bad_off,
+            )
+            assert tz_bad == timezone.utc
+            assert label_bad == "UTC"
+
+    assert format_utc_offset_label(timedelta(hours=-5)) == "UTC-5"
+
+    # Custom window in UTC+8 shifts midnight bounds back by 8 hours in UTC.
+    utc8 = timezone(timedelta(hours=8))
+    start_utc, end_utc = resolve_time_window(
+        "自訂區間",
+        custom_start=date(2026, 12, 5),
+        custom_end=date(2026, 12, 5),
+        now=ref_utc,
+        display_tz=utc8,
+    )
+    assert start_utc == datetime(2026, 12, 4, 16, 0, 0, tzinfo=timezone.utc)
+    assert end_utc == datetime(2026, 12, 5, 15, 59, 59, 999999, tzinfo=timezone.utc)
+
+    # Crossing midnight in UTC+8 puts 20:00 UTC into next day's bucket.
+    sample_df = pd.DataFrame(
+        [
+            {"id": 1, "timestamp": "2026-12-05T20:00:00+00:00", "is_suspicious": False},
+            {"id": 2, "timestamp": "2026-12-05T10:15:30+00:00", "is_suspicious": True},
+        ]
+    )
+    formatted = format_logs_timestamps(sample_df, display_tz=utc8)
+    assert formatted.loc[0, "timestamp"] == "2026-12-06T04:00:00+08:00"
+    assert formatted.loc[1, "timestamp"] == "2026-12-05T18:15:30+08:00"
+
+    trend_utc8 = compute_trend_df(sample_df, freq="D", display_tz=utc8)
+    assert [idx.strftime("%Y-%m-%d") for idx in trend_utc8.index] == [
+        "2026-12-05",
+        "2026-12-06",
+    ]
+
+    # NaT / None timestamps are handled safely without raising.
+    nat_df = pd.DataFrame(
+        [
+            {"id": 1, "timestamp": None, "is_suspicious": False},
+            {"id": 2, "timestamp": "2026-12-05T10:15:30+00:00", "is_suspicious": True},
+        ]
+    )
+    nat_formatted = format_logs_timestamps(nat_df, display_tz=utc8)
+    assert nat_formatted.loc[0, "timestamp"] == ""
+    assert nat_formatted.loc[1, "timestamp"] == "2026-12-05T18:15:30+08:00"
+    nat_trend = compute_trend_df(nat_df, freq="h", display_tz=utc8)
+    assert int(nat_trend["total_requests"].sum()) == 1
+
+    # DST transition hour must not raise ValueError when bucketing with ZoneInfo.
+    from zoneinfo import ZoneInfo
+
+    dst_df = pd.DataFrame(
+        [
+            {"id": 1, "timestamp": "2026-11-01T05:30:00+00:00", "is_suspicious": False},
+            {"id": 2, "timestamp": "2026-11-01T06:30:00+00:00", "is_suspicious": False},
+        ]
+    )
+    dst_trend = compute_trend_df(dst_df, freq="h", display_tz=ZoneInfo("America/New_York"))
+    assert int(dst_trend["total_requests"].sum()) == 2
+
+
+def test_streamlit_dashboard_timezone_selection_and_query_params(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Sidebar timezone selectbox updates display and persists via st.query_params."""
+    app_path = Path(__file__).resolve().parent.parent / "dashboard" / "app.py"
+    db_path = tmp_path / "tz_test.db"
+    store = RequestStore(db_path)
+    process_request(
+        RequestEvent(
+            timestamp=datetime.now(timezone.utc) - timedelta(hours=1),
+            client_ip="10.0.0.9",
+            method="GET",
+            path="/users",
+            status_code=200,
+        ),
+        store,
+    )
+
+    monkeypatch.setenv("HONEYPOT_DB", str(db_path))
+    at = AppTest.from_file(app_path).run()
+    assert not at.exception
+
+    tz_box = next(sb for sb in at.selectbox if sb.label == "顯示時區")
+    assert tz_box.value == AUTO_TIMEZONE_OPTION
+
+    tz_box.set_value("UTC+8").run()
+    assert not at.exception
+    assert at.query_params["tz"] == "UTC+8"
+    assert any("UTC+8" in c.value for c in at.caption)
+    assert any("UTC+8" in s.value for s in at.subheader)
+    assert "+08:00" in at.dataframe[0].value.iloc[0]["timestamp"]
+
+    # Switching back to auto clears the query parameter.
+    tz_box = next(sb for sb in at.selectbox if sb.label == "顯示時區")
+    tz_box.set_value(AUTO_TIMEZONE_OPTION).run()
+    assert not at.exception
+    assert "tz" not in at.query_params
+
+    # Pre-populated query param restores selected timezone on fresh load.
+    at_bookmarked = AppTest.from_file(app_path)
+    at_bookmarked.query_params["tz"] = "UTC+8"
+    at_bookmarked.run()
+    assert not at_bookmarked.exception
+    tz_box_restored = next(sb for sb in at_bookmarked.selectbox if sb.label == "顯示時區")
+    assert tz_box_restored.value == "UTC+8"
+
+    # Invalid query param safely defaults to auto and cleans up query_params.
+    at_bad = AppTest.from_file(app_path)
+    at_bad.query_params["tz"] = "INVALID_TZ"
+    at_bad.run()
+    assert not at_bad.exception
+    tz_box_bad = next(sb for sb in at_bad.selectbox if sb.label == "顯示時區")
+    assert tz_box_bad.value == AUTO_TIMEZONE_OPTION
+    assert "tz" not in at_bad.query_params
+
+    # Custom date range under UTC+8 renders without error.
+    at_custom = AppTest.from_file(app_path)
+    at_custom.query_params["tz"] = "UTC+8"
+    at_custom.run()
+    time_box = next(sb for sb in at_custom.selectbox if sb.label == "時間區間")
+    time_box.set_value("自訂區間").run()
+    assert not at_custom.exception
+    assert any(di.label == "開始日期 (UTC+8)" for di in at_custom.date_input)
+    assert any(di.label == "結束日期 (UTC+8)" for di in at_custom.date_input)
+
 

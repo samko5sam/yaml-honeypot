@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
+import math
 import os
+import re
 import sqlite3
 import sys
-from datetime import date, datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone, tzinfo
 from pathlib import Path
 from typing import Any
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError, available_timezones
 
 import pandas as pd
 import streamlit as st
@@ -31,6 +34,10 @@ TIME_RANGE_PRESETS = [
 ]
 DEFAULT_TIME_RANGE_INDEX = 2  # 最近 7 天
 TREND_GRANULARITY_OPTIONS = ["自動", "每分鐘", "每小時", "每天"]
+AUTO_TIMEZONE_OPTION = "自動（跟隨瀏覽器）"
+MIN_UTC_OFFSET_HOURS = -12
+MAX_UTC_OFFSET_HOURS = 14
+TIMEZONE_QUERY_PARAM = "tz"
 CSV_FORMULA_PREFIXES = ("=", "+", "-", "@")
 CSV_CONTROL_PREFIXES = ("\t", "\r")
 
@@ -85,15 +92,121 @@ def prepare_csv_bytes(df: pd.DataFrame, columns: list[str] | None = None) -> byt
     return export_df.to_csv(index=False).encode("utf-8-sig")
 
 
-def compute_trend_df(logs_df: pd.DataFrame, freq: str = "min") -> pd.DataFrame:
-    """Aggregate total and suspicious request counts by time bucket."""
+def format_utc_offset_label(offset: timedelta) -> str:
+    """Format a UTC offset timedelta as 'UTC', 'UTC+8', 'UTC-5', or 'UTC+5:30'."""
+    total_minutes = round(offset.total_seconds() / 60)
+    if total_minutes == 0:
+        return "UTC"
+    sign = "+" if total_minutes > 0 else "-"
+    hours, minutes = divmod(abs(total_minutes), 60)
+    if minutes == 0:
+        return f"UTC{sign}{hours}"
+    return f"UTC{sign}{hours}:{minutes:02d}"
+
+
+_FIXED_TIMEZONE_MAP: dict[str, timezone] = {
+    format_utc_offset_label(timedelta(hours=hour)): timezone(timedelta(hours=hour))
+    for hour in range(MIN_UTC_OFFSET_HOURS, MAX_UTC_OFFSET_HOURS + 1)
+}
+TIMEZONE_OPTIONS: list[str] = [AUTO_TIMEZONE_OPTION, *_FIXED_TIMEZONE_MAP.keys()]
+_UTC_QUERY_PATTERN = re.compile(r"^UTC(?:\s*([+-]|\s)\s*(\d{1,2}))?$")
+_AVAILABLE_TIMEZONES: frozenset[str] = frozenset(available_timezones())
+
+
+def parse_timezone_query_param(raw: str | None) -> str:
+    """Validate and normalize a URL 'tz' query parameter against TIMEZONE_OPTIONS."""
+    if not isinstance(raw, str):
+        return AUTO_TIMEZONE_OPTION
+    cleaned = raw.strip()
+    if not cleaned or cleaned == AUTO_TIMEZONE_OPTION or cleaned.lower() == "auto":
+        return AUTO_TIMEZONE_OPTION
+
+    match = _UTC_QUERY_PATTERN.fullmatch(cleaned.upper())
+    if not match:
+        return AUTO_TIMEZONE_OPTION
+
+    sign_token, hours_token = match.groups()
+    if hours_token is None:
+        return "UTC"
+
+    hours = int(hours_token)
+    if sign_token == "-":
+        hours = -hours
+    # Unescaped '+' in URL query strings may arrive decoded as a space.
+    if MIN_UTC_OFFSET_HOURS <= hours <= MAX_UTC_OFFSET_HOURS:
+        return format_utc_offset_label(timedelta(hours=hours))
+    return AUTO_TIMEZONE_OPTION
+
+
+def resolve_display_timezone(
+    selected_option: str,
+    browser_timezone: str | None = None,
+    browser_offset_minutes: int | float | None = None,
+    now: datetime | None = None,
+) -> tuple[tzinfo, str]:
+    """Resolve selected sidebar timezone option into (tzinfo, display_label)."""
+    if selected_option != AUTO_TIMEZONE_OPTION:
+        tz_obj = _FIXED_TIMEZONE_MAP.get(selected_option)
+        if tz_obj is None:
+            raise ValueError(f"Unsupported timezone option: {selected_option!r}")
+        return tz_obj, selected_option
+
+    if isinstance(browser_timezone, str):
+        tz_name = browser_timezone.strip()
+        if tz_name and tz_name in _AVAILABLE_TIMEZONES:
+            try:
+                zone = ZoneInfo(tz_name)
+                ref_dt = (now or datetime.now(timezone.utc)).astimezone(zone)
+                offset = ref_dt.utcoffset() or timedelta(0)
+                return zone, f"{format_utc_offset_label(offset)} ({tz_name})"
+            except (ZoneInfoNotFoundError, KeyError, ValueError, OSError):
+                pass
+
+    if (
+        isinstance(browser_offset_minutes, (int, float))
+        and not isinstance(browser_offset_minutes, bool)
+        and math.isfinite(browser_offset_minutes)
+    ):
+        # Browser getTimezoneOffset() uses inverted sign (e.g. -480 for UTC+8).
+        offset_minutes = -round(browser_offset_minutes)
+        if MIN_UTC_OFFSET_HOURS * 60 <= offset_minutes <= MAX_UTC_OFFSET_HOURS * 60:
+            offset = timedelta(minutes=offset_minutes)
+            return timezone(offset), format_utc_offset_label(offset)
+
+    return timezone.utc, "UTC"
+
+
+def format_logs_timestamps(
+    logs_df: pd.DataFrame,
+    display_tz: tzinfo = timezone.utc,
+) -> pd.DataFrame:
+    """Return a copy of logs_df with ISO-8601 timestamps converted to display_tz."""
+    if logs_df.empty or "timestamp" not in logs_df.columns:
+        return logs_df.copy()
+    formatted = logs_df.copy()
+    parsed = pd.to_datetime(formatted["timestamp"], format="ISO8601", utc=True)
+    converted = parsed.dt.tz_convert(display_tz)
+    formatted["timestamp"] = converted.map(
+        lambda ts: "" if pd.isna(ts) else ts.isoformat(timespec="seconds")
+    )
+    return formatted
+
+
+def compute_trend_df(
+    logs_df: pd.DataFrame,
+    freq: str = "min",
+    display_tz: tzinfo = timezone.utc,
+) -> pd.DataFrame:
+    """Aggregate total and suspicious request counts by time bucket in display_tz."""
     if freq not in {"min", "h", "D"}:
         raise ValueError(f"Unsupported trend frequency: {freq!r}")
     if logs_df.empty:
         return pd.DataFrame(columns=["total_requests", "suspicious_requests"])
     work = logs_df.copy()
-    work["dt"] = pd.to_datetime(work["timestamp"], format="ISO8601", utc=True)
-    work["bucket"] = work["dt"].dt.floor(freq)
+    dt_series = pd.to_datetime(work["timestamp"], format="ISO8601", utc=True)
+    # Strip tzinfo after converting to display_tz so floor() avoids DST ambiguity
+    # and charts plot wall-clock hours in the selected timezone.
+    work["bucket"] = dt_series.dt.tz_convert(display_tz).dt.tz_localize(None).dt.floor(freq)
     return (
         work.groupby("bucket")
         .agg(
@@ -109,6 +222,7 @@ def resolve_time_window(
     custom_start: date | None = None,
     custom_end: date | None = None,
     now: datetime | None = None,
+    display_tz: tzinfo = timezone.utc,
 ) -> tuple[datetime | None, datetime | None]:
     """Convert a dashboard time-range preset into UTC (start_time, end_time) bounds."""
     ref_now = now or datetime.now(timezone.utc)
@@ -128,14 +242,17 @@ def resolve_time_window(
     if preset == "全部資料":
         return None, None
     if preset == "自訂區間":
-        start_d = custom_start or ref_now.date()
-        end_d = custom_end or ref_now.date()
+        local_today = ref_now.astimezone(display_tz).date()
+        start_d = custom_start or local_today
+        end_d = custom_end or local_today
         if start_d > end_d:
             raise ValueError("開始日期不能晚於結束日期")
-        start_dt = datetime(start_d.year, start_d.month, start_d.day, 0, 0, 0, tzinfo=timezone.utc)
+        start_dt = datetime(
+            start_d.year, start_d.month, start_d.day, 0, 0, 0, tzinfo=display_tz
+        ).astimezone(timezone.utc)
         end_dt = datetime(
-            end_d.year, end_d.month, end_d.day, 23, 59, 59, 999999, tzinfo=timezone.utc
-        )
+            end_d.year, end_d.month, end_d.day, 23, 59, 59, 999999, tzinfo=display_tz
+        ).astimezone(timezone.utc)
         return start_dt, end_dt
     raise ValueError(f"Unsupported time range preset: {preset!r}")
 
@@ -312,12 +429,36 @@ def main() -> None:
     )
     db_labels = [_format_db_label(p) for p in allowed_dbs]
 
+    now_utc = datetime.now(timezone.utc)
+
     with st.sidebar:
         st.header("設定")
         selected_label = st.selectbox(
             "選擇資料庫（僅限 data/ 與系統設定）",
             options=db_labels,
         )
+        initial_tz_option = parse_timezone_query_param(
+            st.query_params.get(TIMEZONE_QUERY_PARAM)
+        )
+        st.session_state.setdefault("display_timezone", initial_tz_option)
+        selected_tz_option = st.selectbox(
+            "顯示時區",
+            options=TIMEZONE_OPTIONS,
+            key="display_timezone",
+        )
+        if selected_tz_option == AUTO_TIMEZONE_OPTION:
+            if TIMEZONE_QUERY_PARAM in st.query_params:
+                st.query_params.pop(TIMEZONE_QUERY_PARAM, None)
+        elif st.query_params.get(TIMEZONE_QUERY_PARAM) != selected_tz_option:
+            st.query_params[TIMEZONE_QUERY_PARAM] = selected_tz_option
+
+        display_tz, tz_label = resolve_display_timezone(
+            selected_tz_option,
+            browser_timezone=st.context.timezone,
+            browser_offset_minutes=st.context.timezone_offset,
+            now=now_utc,
+        )
+        st.caption(f"目前套用時區：{tz_label}")
         if st.button("重新整理資料"):
             st.rerun()
 
@@ -329,7 +470,7 @@ def main() -> None:
         st.error(f"所選路徑不是有效的資料庫檔案：`{selected_label}`。")
         st.stop()
 
-    now_utc = datetime.now(timezone.utc)
+    now_display = now_utc.astimezone(display_tz)
     t_col1, t_col2 = st.columns([2, 1])
     with t_col1:
         time_preset = st.selectbox(
@@ -349,11 +490,14 @@ def main() -> None:
         d_col1, d_col2 = st.columns(2)
         with d_col1:
             custom_start = st.date_input(
-                "開始日期 (UTC)",
-                value=now_utc.date() - timedelta(days=7),
+                f"開始日期 ({tz_label})",
+                value=now_display.date() - timedelta(days=7),
             )
         with d_col2:
-            custom_end = st.date_input("結束日期 (UTC)", value=now_utc.date())
+            custom_end = st.date_input(
+                f"結束日期 ({tz_label})",
+                value=now_display.date(),
+            )
 
     try:
         start_time, end_time = resolve_time_window(
@@ -361,6 +505,7 @@ def main() -> None:
             custom_start=custom_start,
             custom_end=custom_end,
             now=now_utc,
+            display_tz=display_tz,
         )
     except ValueError as exc:
         st.warning(f"{exc}，請調整自訂時間區間。")
@@ -382,12 +527,14 @@ def main() -> None:
         st.stop()
 
     if start_time is not None and end_time is not None:
+        start_display = start_time.astimezone(display_tz)
+        end_display = end_time.astimezone(display_tz)
         range_caption = (
-            f"查詢範圍：{start_time.strftime('%Y-%m-%d %H:%M UTC')} ～ "
-            f"{end_time.strftime('%Y-%m-%d %H:%M UTC')}"
+            f"查詢範圍：{start_display.strftime('%Y-%m-%d %H:%M')} {tz_label} ～ "
+            f"{end_display.strftime('%Y-%m-%d %H:%M')} {tz_label}"
         )
     else:
-        range_caption = "查詢範圍：全部歷史資料"
+        range_caption = f"查詢範圍：全部歷史資料（顯示時區：{tz_label}）"
     if len(logs) == DEFAULT_LOG_LIMIT:
         range_caption += f"（明細與趨勢最多顯示最新 {DEFAULT_LOG_LIMIT} 筆）"
     st.caption(range_caption)
@@ -432,9 +579,11 @@ def main() -> None:
     trend_col, ip_col = st.columns(2)
 
     with trend_col:
-        st.subheader("請求時間趨勢 (Request Trend)")
+        st.subheader(f"請求時間趨勢 (Request Trend, {tz_label})")
         if not logs_df.empty:
-            st.line_chart(compute_trend_df(logs_df, freq=trend_freq))
+            st.line_chart(
+                compute_trend_df(logs_df, freq=trend_freq, display_tz=display_tz)
+            )
         else:
             st.info("目前尚無時間趨勢資料。")
 
@@ -470,11 +619,12 @@ def main() -> None:
             label_filter=label_option,
             search_query=search_query,
         )
-        st.caption(f"顯示 {len(filtered_df)} / {len(logs_df)} 筆紀錄")
+        display_df = format_logs_timestamps(filtered_df, display_tz=display_tz)
+        st.caption(f"顯示 {len(display_df)} / {len(logs_df)} 筆紀錄（時區：{tz_label}）")
 
-        st.dataframe(filtered_df[DISPLAY_COLUMNS], width="stretch", hide_index=True)
+        st.dataframe(display_df[DISPLAY_COLUMNS], width="stretch", hide_index=True)
 
-        csv_bytes = prepare_csv_bytes(filtered_df, DISPLAY_COLUMNS)
+        csv_bytes = prepare_csv_bytes(display_df, DISPLAY_COLUMNS)
         st.download_button(
             label="下載 CSV 摘要",
             data=csv_bytes,
