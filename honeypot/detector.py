@@ -8,6 +8,8 @@ from urllib.parse import parse_qsl, unquote
 
 from honeypot.models import DetectionConfig, DetectionResult, RequestEvent
 
+LOGIN_THRESHOLD_RULE = "login_threshold_exceeded"
+
 SQLI_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
     (
         "sqli_union_select",
@@ -30,7 +32,8 @@ SQLI_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
     (
         "sqli_stacked_query",
         re.compile(
-            r";\s*(drop|delete|insert|update|alter|exec|execute|union)\b",
+            r";\s*(?:(?:drop|delete|insert|alter|exec|execute|union)\b"
+            r"|update\s+(?:[^;\s]+\s+)+?set\b)",
             re.IGNORECASE,
         ),
     ),
@@ -139,7 +142,7 @@ def detect_repeated_login(
         return None
     return DetectionResult(
         label="brute_force",
-        matched_rule="login_threshold_exceeded",
+        matched_rule=LOGIN_THRESHOLD_RULE,
         detail=(
             f"IP {client_ip} reached {attempt_count} login attempts "
             f"within {config.login_window_seconds}s (threshold: {config.login_threshold})"

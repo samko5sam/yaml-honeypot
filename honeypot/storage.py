@@ -3,14 +3,22 @@
 from __future__ import annotations
 
 import json
+import re
 import sqlite3
 from contextlib import closing
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
-from honeypot.detector import analyze_request, detect_repeated_login, is_login_attempt
+from honeypot.detector import (
+    LOGIN_THRESHOLD_RULE,
+    analyze_request,
+    detect_repeated_login,
+    is_login_attempt,
+)
 from honeypot.models import DetectionConfig, DetectionResult, RequestEvent
+
+_LOGIN_ALERT_POLICY = re.compile(r" within ([1-9][0-9]*)s \(threshold: ([1-9][0-9]*)\)\Z")
 
 SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS requests (
@@ -43,6 +51,15 @@ CREATE INDEX IF NOT EXISTS idx_requests_ip_timestamp ON requests(client_ip, time
 CREATE INDEX IF NOT EXISTS idx_detections_request_id ON detections(request_id);
 CREATE INDEX IF NOT EXISTS idx_detections_label ON detections(label);
 """
+
+
+def _shift_utc(reference: datetime, seconds: int) -> datetime:
+    """Shift a UTC timestamp, capping the result at the supported datetime bounds."""
+    try:
+        return reference + timedelta(seconds=seconds)
+    except OverflowError:
+        boundary = datetime.min if seconds < 0 else datetime.max
+        return boundary.replace(tzinfo=timezone.utc)
 
 
 class RequestStore:
@@ -91,7 +108,7 @@ class RequestStore:
         reference_utc: datetime,
         through_id: int | None = None,
     ) -> int:
-        cutoff = (reference_utc - timedelta(seconds=window_seconds)).isoformat()
+        cutoff = _shift_utc(reference_utc, -window_seconds).isoformat()
         upper = reference_utc.isoformat()
         # Request IDs break ties between attempts with the same timestamp.
         row = conn.execute(
@@ -179,36 +196,55 @@ class RequestStore:
     def _update_later_logins(
         self, conn: sqlite3.Connection, client_ip: str, reference: datetime, config: DetectionConfig
     ) -> None:
-        # Only later attempts within one window can gain a detection from this insert.
-        latest = reference + timedelta(seconds=config.login_window_seconds)
+        # Existing alerts may use a longer window than the current configuration.
+        latest = _shift_utc(reference, config.login_window_seconds)
         later = conn.execute(
             """
-            SELECT r.id, r.timestamp
+            SELECT r.id, r.timestamp, d.id AS detection_id, d.matched_rule, d.detail
             FROM requests r
+            LEFT JOIN detections d ON d.request_id = r.id AND d.label = 'brute_force'
             WHERE r.client_ip = ?
               AND r.method COLLATE NOCASE = 'POST'
               AND rtrim(r.path, '/') = rtrim(?, '/')
               AND r.timestamp > ?
-              AND r.timestamp <= ?
-              AND NOT EXISTS (
-                  SELECT 1 FROM detections d
-                  WHERE d.request_id = r.id AND d.label = 'brute_force'
-              )
+              AND (r.timestamp <= ? OR d.matched_rule = ?)
             """,
-            (client_ip, config.login_path, reference.isoformat(), latest.isoformat()),
+            (client_ip, config.login_path, reference.isoformat(), latest.isoformat(), LOGIN_THRESHOLD_RULE),
         ).fetchall()
         for row in later:
+            timestamp = datetime.fromisoformat(row["timestamp"])
+            alert_config = config
+            if row["detection_id"] is not None:
+                if row["matched_rule"] != LOGIN_THRESHOLD_RULE:
+                    continue
+                # Older databases store the rule settings in the generated alert detail.
+                saved_policy = _LOGIN_ALERT_POLICY.search(row["detail"])
+                if saved_policy is None:
+                    continue
+                window, threshold = map(int, saved_policy.groups())
+                if reference < _shift_utc(timestamp, -window):
+                    continue
+                alert_config = config.model_copy(
+                    update={"login_window_seconds": window, "login_threshold": threshold}
+                )
             attempt_count = self._count_login_attempts(
                 conn,
                 client_ip,
-                config.login_path,
-                config.login_window_seconds,
-                datetime.fromisoformat(row["timestamp"]),
+                alert_config.login_path,
+                alert_config.login_window_seconds,
+                timestamp,
                 row["id"],
             )
-            match = detect_repeated_login(client_ip, attempt_count, config)
-            if match is not None:
+            match = detect_repeated_login(client_ip, attempt_count, alert_config)
+            if match is None:
+                continue
+            if row["detection_id"] is None:
                 self._insert_detections(conn, row["id"], [match])
+            else:
+                conn.execute(
+                    "UPDATE detections SET detail = ? WHERE id = ?",
+                    (match.detail, row["detection_id"]),
+                )
 
     @staticmethod
     def _normalize_utc(dt: datetime) -> datetime:
@@ -218,28 +254,25 @@ class RequestStore:
         return dt.astimezone(timezone.utc)
 
     @classmethod
-    def _build_time_filter(
+    def _time_bounds(
         cls,
         start_time: datetime | None,
         end_time: datetime | None,
-    ) -> tuple[str, list[str]]:
-        """Build a parameterized WHERE clause for r.timestamp bounds."""
-        start_utc = cls._normalize_utc(start_time) if start_time is not None else None
-        end_utc = cls._normalize_utc(end_time) if end_time is not None else None
-        if start_utc is not None and end_utc is not None and start_utc > end_utc:
+    ) -> tuple[str, str]:
+        """Return inclusive bounds for stored UTC timestamps, including open-ended ranges."""
+        start_utc = (
+            cls._normalize_utc(start_time)
+            if start_time is not None
+            else datetime.min.replace(tzinfo=timezone.utc)
+        )
+        end_utc = (
+            cls._normalize_utc(end_time)
+            if end_time is not None
+            else datetime.max.replace(tzinfo=timezone.utc)
+        )
+        if start_utc > end_utc:
             raise ValueError("start_time must be <= end_time")
-
-        clauses: list[str] = []
-        params: list[str] = []
-        if start_utc is not None:
-            clauses.append("r.timestamp >= ?")
-            params.append(start_utc.isoformat())
-        if end_utc is not None:
-            clauses.append("r.timestamp <= ?")
-            params.append(end_utc.isoformat())
-
-        where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
-        return where_sql, params
+        return start_utc.isoformat(), end_utc.isoformat()
 
     def fetch_logs(
         self,
@@ -251,8 +284,8 @@ class RequestStore:
         if limit is not None and limit <= 0:
             raise ValueError("limit must be > 0")
 
-        where_sql, time_params = self._build_time_filter(start_time, end_time)
-        query = f"""
+        start, end = self._time_bounds(start_time, end_time)
+        query = """
             SELECT
                 r.id,
                 r.timestamp,
@@ -268,17 +301,15 @@ class RequestStore:
                 CASE WHEN COUNT(d.id) > 0 THEN 1 ELSE 0 END AS is_suspicious
             FROM requests r
             LEFT JOIN detections d ON d.request_id = r.id
-            {where_sql}
+            WHERE r.timestamp BETWEEN ? AND ?
             GROUP BY r.id
             ORDER BY r.id DESC
+            LIMIT ?
         """
-        params: list[Any] = list(time_params)
-        if limit is not None:
-            query += " LIMIT ?"
-            params.append(limit)
-
+        # SQLite uses a negative LIMIT for an unbounded result.
+        max_rows = -1 if limit is None else limit
         with closing(self._connect()) as conn, conn:
-            rows = conn.execute(query, tuple(params)).fetchall()
+            rows = conn.execute(query, (start, end, max_rows)).fetchall()
 
         return [
             {
@@ -304,21 +335,21 @@ class RequestStore:
         end_time: datetime | None = None,
     ) -> list[dict[str, Any]]:
         """Return request counts by method and path, ignoring trailing slashes."""
-        where_sql, params = self._build_time_filter(start_time, end_time)
-        query = f"""
+        bounds = self._time_bounds(start_time, end_time)
+        query = """
             SELECT
                 COALESCE(NULLIF(rtrim(r.path, '/'), ''), '/') AS path,
-                r.method,
+                upper(r.method) AS method,
                 COUNT(DISTINCT r.id) AS total_requests,
                 COUNT(DISTINCT d.request_id) AS suspicious_requests
             FROM requests r
             LEFT JOIN detections d ON d.request_id = r.id
-            {where_sql}
-            GROUP BY rtrim(r.path, '/'), r.method
-            ORDER BY total_requests DESC, path ASC
+            WHERE r.timestamp BETWEEN ? AND ?
+            GROUP BY rtrim(r.path, '/'), upper(r.method)
+            ORDER BY total_requests DESC, path ASC, method ASC
         """
         with closing(self._connect()) as conn, conn:
-            rows = conn.execute(query, tuple(params)).fetchall()
+            rows = conn.execute(query, bounds).fetchall()
         return [dict(row) for row in rows]
 
     def get_detection_summary(
@@ -327,26 +358,28 @@ class RequestStore:
         end_time: datetime | None = None,
     ) -> dict[str, Any]:
         """Return overall counts and breakdown by attack label."""
-        where_sql, params = self._build_time_filter(start_time, end_time)
-        totals_query = f"""
+        bounds = self._time_bounds(start_time, end_time)
+        totals_query = """
             SELECT
                 COUNT(DISTINCT r.id) AS total_requests,
                 COUNT(DISTINCT d.request_id) AS suspicious_requests
             FROM requests r
             LEFT JOIN detections d ON d.request_id = r.id
-            {where_sql}
+            WHERE r.timestamp BETWEEN ? AND ?
         """
-        labels_query = f"""
+        labels_query = """
             SELECT d.label, COUNT(*) AS count
             FROM detections d
             JOIN requests r ON r.id = d.request_id
-            {where_sql}
+            WHERE r.timestamp BETWEEN ? AND ?
             GROUP BY d.label
             ORDER BY count DESC
         """
         with closing(self._connect()) as conn, conn:
-            totals = conn.execute(totals_query, tuple(params)).fetchone()
-            label_rows = conn.execute(labels_query, tuple(params)).fetchall()
+            # Both dashboard queries must see the same committed requests.
+            conn.execute("BEGIN")
+            totals = conn.execute(totals_query, bounds).fetchone()
+            label_rows = conn.execute(labels_query, bounds).fetchall()
 
         return {
             "total_requests": int(totals["total_requests"]) if totals else 0,
