@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
+import json
 import re
-from urllib.parse import unquote
+from urllib.parse import parse_qsl, unquote
 
 from honeypot.models import DetectionConfig, DetectionResult, RequestEvent
 
@@ -15,7 +16,10 @@ SQLI_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
     (
         "sqli_boolean_tautology",
         re.compile(
-            r"(['\"]\s*(or|and)\s*['\"]?\w+['\"]?\s*=\s*['\"]?\w+['\"]?|\b(or|and)\s+\d+\s*=\s*\d+)",
+            r"['\"]\s*(?:or|and)\s*['\"]?\w+['\"]?\s*=\s*['\"]?\w+['\"]?"
+            r"|(?:\A|/)\s*(?:[+-]?[0-9]+\s+)?(?:or|and)\s+"
+            r"0*(?P<integer>[1-9][0-9]*|0)\s*=\s*0*(?P=integer)"
+            r"(?=\s*(?:\Z|--|#|/\*))",
             re.IGNORECASE,
         ),
     ),
@@ -42,7 +46,10 @@ SQLI_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
 PATH_TRAVERSAL_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
     (
         "path_traversal_dot_dot",
-        re.compile(r"(\.\./|\.\.\\|%2e%2e%2f|%2e%2e/|%2e%2e%5c)", re.IGNORECASE),
+        re.compile(
+            r"\A\s*(?:[^\s/\\]*[/\\])*(?:\.\.[/\\]|%2e%2e(?:%2f|%5c|/))",
+            re.IGNORECASE,
+        ),
     ),
     (
         "path_traversal_sensitive_file",
@@ -54,42 +61,67 @@ PATH_TRAVERSAL_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
 ]
 
 
-def _collect_inspectable_text(event: RequestEvent) -> str:
-    """Combine path, query params, and body (raw + URL-decoded) for pattern matching."""
-    parts = [event.path, event.body]
+def _body_fields(event: RequestEvent) -> list[str]:
+    """Extract individual fields from structured bodies for pattern context."""
+    content_type = event.headers.get("content-type", "").split(";", 1)[0].strip().lower()
+    if content_type == "application/x-www-form-urlencoded":
+        return [part for pair in parse_qsl(event.body, keep_blank_values=True) for part in pair]
+
+    if not event.body.lstrip().startswith(("{", "[", '"')):
+        key, separator, value = event.body.partition("=")
+        if separator and re.fullmatch(r"[A-Za-z_][\w.-]*", key.strip()):
+            return [event.body, value]
+        return [event.body]
+    try:
+        # Keep every object member, including repeated keys.
+        pending = [json.loads(event.body, object_pairs_hook=list)]
+    except (ValueError, RecursionError):
+        return [event.body]
+
+    fields: list[str] = []
+    while pending:
+        value = pending.pop()
+        if isinstance(value, str):
+            fields.append(value)
+        elif isinstance(value, (list, tuple)):
+            pending.extend(reversed(value))
+    return fields
+
+
+def _collect_inspectable_text(event: RequestEvent) -> list[str]:
+    """Collect independent request fields and their URL-decoded variants."""
+    parts = [event.path, *_body_fields(event)]
     for key, value in event.query_params.items():
-        parts.append(f"{key}={value}")
-    raw = "\n".join(parts)
-    decoded = unquote(raw)
-    if decoded != raw:
-        return f"{raw}\n{decoded}"
-    return raw
+        parts.extend((key, value))
+    decoded_parts = [decoded for part in parts if (decoded := unquote(part)) != part]
+    return parts + decoded_parts
+
+
+def _detect_pattern(
+    fields: list[str],
+    patterns: list[tuple[str, re.Pattern[str]]],
+    label: str,
+    description: str,
+) -> DetectionResult | None:
+    for rule_name, pattern in patterns:
+        for field in fields:
+            if match := pattern.search(field):
+                return DetectionResult(
+                    label=label,
+                    matched_rule=rule_name,
+                    detail=f"Matched {description} pattern: {match.group(0)!r}",
+                )
+    return None
 
 
 def detect_sqli(text: str) -> DetectionResult | None:
     """Return a DetectionResult if SQL injection-like input is found."""
-    for rule_name, pattern in SQLI_PATTERNS:
-        match = pattern.search(text)
-        if match:
-            return DetectionResult(
-                label="sqli",
-                matched_rule=rule_name,
-                detail=f"Matched SQLi pattern: {match.group(0)!r}",
-            )
-    return None
+    return _detect_pattern([text], SQLI_PATTERNS, "sqli", "SQLi")
 
 
 def detect_path_traversal(text: str) -> DetectionResult | None:
     """Return a DetectionResult if path traversal-like input is found."""
-    for rule_name, pattern in PATH_TRAVERSAL_PATTERNS:
-        match = pattern.search(text)
-        if match:
-            return DetectionResult(
-                label="path_traversal",
-                matched_rule=rule_name,
-                detail=f"Matched Path Traversal pattern: {match.group(0)!r}",
-            )
-    return None
+    return _detect_pattern([text], PATH_TRAVERSAL_PATTERNS, "path_traversal", "Path Traversal")
 
 
 def is_login_attempt(event: RequestEvent, config: DetectionConfig) -> bool:
@@ -99,6 +131,22 @@ def is_login_attempt(event: RequestEvent, config: DetectionConfig) -> bool:
     return normalized_event_path == normalized_login_path and event.method.upper() == "POST"
 
 
+def detect_repeated_login(
+    client_ip: str, attempt_count: int, config: DetectionConfig
+) -> DetectionResult | None:
+    """Label a login when the count including that attempt exceeds the threshold."""
+    if attempt_count <= config.login_threshold:
+        return None
+    return DetectionResult(
+        label="brute_force",
+        matched_rule="login_threshold_exceeded",
+        detail=(
+            f"IP {client_ip} reached {attempt_count} login attempts "
+            f"within {config.login_window_seconds}s (threshold: {config.login_threshold})"
+        ),
+    )
+
+
 def analyze_request(
     event: RequestEvent,
     recent_login_count: int = 0,
@@ -106,27 +154,22 @@ def analyze_request(
 ) -> list[DetectionResult]:
     """Run all rule-based detectors on a RequestEvent."""
     cfg = config or DetectionConfig()
-    text = _collect_inspectable_text(event)
+    fields = _collect_inspectable_text(event)
     results: list[DetectionResult] = []
 
-    sqli_match = detect_sqli(text)
+    sqli_match = _detect_pattern(fields, SQLI_PATTERNS, "sqli", "SQLi")
     if sqli_match is not None:
         results.append(sqli_match)
 
-    traversal_match = detect_path_traversal(text)
+    traversal_match = _detect_pattern(
+        fields, PATH_TRAVERSAL_PATTERNS, "path_traversal", "Path Traversal"
+    )
     if traversal_match is not None:
         results.append(traversal_match)
 
-    if is_login_attempt(event, cfg) and (recent_login_count + 1) > cfg.login_threshold:
-        results.append(
-            DetectionResult(
-                label="brute_force",
-                matched_rule="login_threshold_exceeded",
-                detail=(
-                    f"IP {event.client_ip} reached {recent_login_count + 1} login attempts "
-                    f"within {cfg.login_window_seconds}s (threshold: {cfg.login_threshold})"
-                ),
-            )
-        )
+    if is_login_attempt(event, cfg):
+        repeated_login = detect_repeated_login(event.client_ip, recent_login_count + 1, cfg)
+        if repeated_login is not None:
+            results.append(repeated_login)
 
     return results
