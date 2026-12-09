@@ -60,9 +60,23 @@ class ServerConfig(BaseModel):
     max_body_size: int = Field(default=1024 * 1024, gt=0)  # Default to 1 MB
 
 
+class CustomerProfile(BaseModel):
+    industry: str = Field(min_length=1, pattern=r"\S")
+    technology_stack: list[str] = Field(min_length=1)
+
+    @field_validator("technology_stack")
+    @classmethod
+    def clean_stack(cls, values: list[str]) -> list[str]:
+        cleaned = [value.strip().casefold() for value in values]
+        if "" in cleaned:
+            raise ValueError("Technology names must contain text")
+        return list(dict.fromkeys(cleaned))
+
+
 class HoneypotConfig(BaseModel):
     """Top-level configuration parsed from endpoints YAML."""
 
+    customer_profile: CustomerProfile | None = None
     server: ServerConfig = Field(default_factory=ServerConfig)
     detection: DetectionConfig = Field(default_factory=DetectionConfig)
     fallback: FallbackConfig = Field(default_factory=FallbackConfig)

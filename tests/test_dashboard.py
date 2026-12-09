@@ -38,6 +38,24 @@ from dashboard.app import (
 )
 from honeypot.models import RequestEvent
 from honeypot.storage import RequestStore, process_request
+from dashboard.app import profile_guidance
+from honeypot.models import CustomerProfile, DetectionResult
+
+
+def test_profile_filters_existing_mixed_alerts(tmp_path):
+    store = RequestStore(tmp_path / "profile.db")
+    event = RequestEvent(path="/users", method="GET")
+    for labels in (["xss"], ["sqli", "xss"]):
+        store.log_request(event, [DetectionResult(label=k, matched_rule=k, detail=k) for k in labels])
+    guidance = profile_guidance(CustomerProfile(industry="finance", technology_stack=["PostgreSQL"]))
+    assert guidance["sqli"] == "P1\n檢查資料庫存取紀錄，並確認查詢使用參數綁定。"
+    labels = tuple(guidance)
+    assert store.get_detection_summary(relevant_labels=labels) == {
+        "total_requests": 2, "suspicious_requests": 1, "by_label": {"sqli": 1}
+    }
+    assert store.get_endpoint_stats(relevant_labels=labels)[0]["suspicious_requests"] == 1
+    assert [r["labels"] for r in store.fetch_logs(relevant_labels=labels)] == ["sqli", ""]
+    assert store.get_detection_summary()["by_label"]["xss"] == 2
 
 # Columns that dashboard/app.py accesses by name on the dicts returned by
 # fetch_logs().  If any of these disappear the dashboard will crash at runtime.
@@ -58,6 +76,14 @@ REQUIRED_LOG_COLUMNS = set(DISPLAY_COLUMNS) | {
 
 # Keys that dashboard/app.py reads from get_detection_summary().
 REQUIRED_SUMMARY_KEYS = {"total_requests", "suspicious_requests", "by_label"}
+
+
+@pytest.fixture(autouse=True)
+def dashboard_config(tmp_path, monkeypatch):
+    """Run dashboard tests independently of the operator's local profile."""
+    path = tmp_path / "endpoints.yaml"
+    path.write_text("{}", encoding="utf-8")
+    monkeypatch.setenv("HONEYPOT_CONFIG", str(path))
 
 # Keys that dashboard/app.py reads from each row of get_endpoint_stats().
 REQUIRED_ENDPOINT_STAT_KEYS = {"path", "method", "total_requests", "suspicious_requests"}
@@ -314,6 +340,8 @@ def test_streamlit_dashboard_renders_missing_empty_and_populated_db(
     at_pop = AppTest.from_file(app_path).run()
     assert not at_pop.exception
     assert [m.value for m in at_pop.metric] == ["2", "1", "50.0%", "2"]
+    assert any("處置建議" in item.value for item in at_pop.markdown)
+    assert any("sqli · P2\n檢查資料庫存取紀錄" in item.value for item in at_pop.text)
 
     # Sidebar uses selectbox for DB selection (no arbitrary filesystem text_input).
     assert len(at_pop.text_input) == 1

@@ -279,6 +279,7 @@ class RequestStore:
         limit: int | None = None,
         start_time: datetime | None = None,
         end_time: datetime | None = None,
+        relevant_labels: tuple[str, ...] | None = None,
     ) -> list[dict[str, Any]]:
         """Fetch request logs joined with aggregated detection labels."""
         if limit is not None and limit <= 0:
@@ -301,6 +302,7 @@ class RequestStore:
                 CASE WHEN COUNT(d.id) > 0 THEN 1 ELSE 0 END AS is_suspicious
             FROM requests r
             LEFT JOIN detections d ON d.request_id = r.id
+                AND (? IS NULL OR d.label IN (SELECT value FROM json_each(?)))
             WHERE r.timestamp BETWEEN ? AND ?
             GROUP BY r.id
             ORDER BY r.id DESC
@@ -308,8 +310,9 @@ class RequestStore:
         """
         # SQLite uses a negative LIMIT for an unbounded result.
         max_rows = -1 if limit is None else limit
+        labels = json.dumps(relevant_labels) if relevant_labels is not None else None
         with closing(self._connect()) as conn, conn:
-            rows = conn.execute(query, (start, end, max_rows)).fetchall()
+            rows = conn.execute(query, (labels, labels, start, end, max_rows)).fetchall()
 
         return [
             {
@@ -333,6 +336,7 @@ class RequestStore:
         self,
         start_time: datetime | None = None,
         end_time: datetime | None = None,
+        relevant_labels: tuple[str, ...] | None = None,
     ) -> list[dict[str, Any]]:
         """Return request counts by method and path, ignoring trailing slashes."""
         bounds = self._time_bounds(start_time, end_time)
@@ -344,18 +348,21 @@ class RequestStore:
                 COUNT(DISTINCT d.request_id) AS suspicious_requests
             FROM requests r
             LEFT JOIN detections d ON d.request_id = r.id
+                AND (? IS NULL OR d.label IN (SELECT value FROM json_each(?)))
             WHERE r.timestamp BETWEEN ? AND ?
             GROUP BY rtrim(r.path, '/'), upper(r.method)
             ORDER BY total_requests DESC, path ASC, method ASC
         """
+        labels = json.dumps(relevant_labels) if relevant_labels is not None else None
         with closing(self._connect()) as conn, conn:
-            rows = conn.execute(query, bounds).fetchall()
+            rows = conn.execute(query, (labels, labels, *bounds)).fetchall()
         return [dict(row) for row in rows]
 
     def get_detection_summary(
         self,
         start_time: datetime | None = None,
         end_time: datetime | None = None,
+        relevant_labels: tuple[str, ...] | None = None,
     ) -> dict[str, Any]:
         """Return overall counts and breakdown by attack label."""
         bounds = self._time_bounds(start_time, end_time)
@@ -365,6 +372,7 @@ class RequestStore:
                 COUNT(DISTINCT d.request_id) AS suspicious_requests
             FROM requests r
             LEFT JOIN detections d ON d.request_id = r.id
+                AND (? IS NULL OR d.label IN (SELECT value FROM json_each(?)))
             WHERE r.timestamp BETWEEN ? AND ?
         """
         labels_query = """
@@ -372,14 +380,16 @@ class RequestStore:
             FROM detections d
             JOIN requests r ON r.id = d.request_id
             WHERE r.timestamp BETWEEN ? AND ?
+                AND (? IS NULL OR d.label IN (SELECT value FROM json_each(?)))
             GROUP BY d.label
             ORDER BY count DESC
         """
+        labels = json.dumps(relevant_labels) if relevant_labels is not None else None
         with closing(self._connect()) as conn, conn:
             # Both dashboard queries must see the same committed requests.
             conn.execute("BEGIN")
-            totals = conn.execute(totals_query, bounds).fetchone()
-            label_rows = conn.execute(labels_query, bounds).fetchall()
+            totals = conn.execute(totals_query, (labels, labels, *bounds)).fetchone()
+            label_rows = conn.execute(labels_query, (*bounds, labels, labels)).fetchall()
 
         return {
             "total_requests": int(totals["total_requests"]) if totals else 0,

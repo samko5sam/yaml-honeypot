@@ -10,6 +10,24 @@ from honeypot.models import DetectionConfig, RequestEvent
 from honeypot.storage import RequestStore, process_request
 
 
+@pytest.mark.parametrize(("value", "agent", "expected"), [
+    ("%3Cscript%3E", "", {"xss": "T1190"}),
+    ("<img onerror=", "", {"xss": "T1190"}),
+    ("sample; whoami", "", {"command_injection": "T1190"}),
+    ("https://[::1]/sample", "Nikto/2", {"ssrf": "T1190", "scanner": "T1595"}),
+    ("http://169.254.1.1/", "", {"ssrf": "T1190"}),
+    ("http://[broken", "", {}),
+    ("https://localhost.example.org/", "Mozilla/5.0", {}),
+    ("nikto", "curl/8", {}),
+    ("<scripture> sample; identity", "", {}),
+])
+def test_probe_context(value, agent, expected):
+    event = RequestEvent(method="GET", path="/", query_params={"input": value},
+                         headers={"User-Agent": agent})
+    results = analyze_request(event)
+    assert {item.label: item.detail.split(":")[0] for item in results} == expected
+
+
 def test_detect_sqli_and_normal() -> None:
     sqli_event = RequestEvent(
         method="GET",

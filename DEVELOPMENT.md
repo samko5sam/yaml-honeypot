@@ -72,6 +72,8 @@ streamlit run dashboard/app.py   # 側邊欄將 DB 路徑改為 data/eval.db
 
 評估腳本發送的每筆請求都帶有 `X-Eval-Case` header，可在儀表板的 headers 欄位中識別評估資料。
 
+現有標記資料集評估 SQLi、路徑穿越與重複登入。四種新增偵測的 ATT&CK 對應由 `tests/test_detector.py` 驗證；客戶輪廓的 YAML 驗證與歷史告警篩選分別由 `tests/test_config.py` 和 `tests/test_dashboard.py` 涵蓋。
+
 ---
 
 ## 4. 發布 Docker 映像檔至 GHCR
@@ -91,7 +93,7 @@ git push origin v0.1.0
 
 ```text
 .
-├── config/endpoints.yaml        # 誘餌 API 路由與偵測門檻設定檔
+├── config/endpoints.yaml        # 誘餌 API 路由、偵測門檻與選用的客戶輪廓
 ├── honeypot/                    # 蜜罐核心套件（FastAPI / 偵測 / SQLite）
 ├── dashboard/app.py             # Streamlit 情資儀表板與 CSV 匯出
 ├── scripts/                     # 效能評估腳本與標記測試集
@@ -105,5 +107,5 @@ git push origin v0.1.0
 | :--- | :--- | :--- |
 | **共用介面** | `honeypot/models.py`, `config/endpoints.yaml` | 定義 `RequestEvent`、`DetectionResult`、`HoneypotConfig` 與預設 YAML |
 | **Person 1** | `honeypot/config_loader.py`, `honeypot/server.py`, `tests/test_api.py` | 解析 YAML、動態註冊 FastAPI 路由、處理未定義路徑並轉發請求 |
-| **Person 2** | `honeypot/detector.py`, `honeypot/storage.py`, `tests/test_detector.py` | SQLite 儲存、三類攻擊規則偵測（SQLi / Path Traversal / Brute-force）與統計查詢 |
-| **Person 3** | `dashboard/app.py`, `scripts/labeled_requests.json`, `scripts/evaluate.py`, `tests/test_e2e_eval.py` | Streamlit 儀表板、CSV 匯出、標記測試集與 TPR/FPR 評估 |
+| **Person 2** | `honeypot/detector.py`, `honeypot/storage.py`, `tests/test_detector.py` | SQLite 儲存、七類規則式偵測、四種新增類別的 ATT&CK 對應與依標籤篩選的統計查詢 |
+| **Person 3** | `dashboard/app.py`, `scripts/labeled_requests.json`, `scripts/evaluate.py`, `tests/test_e2e_eval.py` | Streamlit 儀表板、依客戶輪廓顯示相關告警與處置優先順序、CSV 匯出、標記測試集與 TPR/FPR 評估 |

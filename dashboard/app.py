@@ -19,9 +19,38 @@ _PROJECT_ROOT = Path(__file__).resolve().parent.parent
 if str(_PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(_PROJECT_ROOT))
 
+from honeypot.detector import ATTACK_CONTEXT
+from honeypot.config_loader import load_config
+from honeypot.models import CustomerProfile
+from yaml import YAMLError
 from honeypot.storage import RequestStore
 
 DEFAULT_DATA_DIR = _PROJECT_ROOT / "data"
+
+# Capability tags can also describe stacks whose product names are absent here.
+PROFILE_RULES = {
+    "sqli": ("sql sqlite postgresql postgres mysql mariadb mssql", 2, "檢查資料庫存取紀錄，並確認查詢使用參數綁定。"),
+    "xss": ("html javascript react vue angular streamlit", 2, "檢查網頁顯示使用者輸入的位置，確認已依輸出情境正確編碼。"),
+    "command_injection": ("shell bash powershell subprocess", 1, "檢查程序執行紀錄，避免將請求內容直接拼入 shell 指令。"),
+    "ssrf": ("outbound-http requests httpx webhook", 2, "檢查伺服器的對外連線紀錄，並限制應用程式可連線的目的地。"),
+    "path_traversal": ("filesystem nginx apache", 2, "檢查檔案存取紀錄，並將可讀取的檔案限制在指定目錄內。"),
+    "brute_force": ("auth login oauth oidc", 2, "檢查登入失敗紀錄，限制登入嘗試頻率，並啟用多因素驗證。"),
+    "scanner": ("", 3, "檢查來源 IP 存取過哪些路徑，並確認對外開放的服務是否都需要公開。"),
+}
+
+
+def profile_guidance(profile: CustomerProfile | None) -> dict[str, str]:
+    guidance = {}
+    for label, (tags, priority, action) in PROFILE_RULES.items():
+        if profile is not None:
+            if tags and set(tags.split()).isdisjoint(profile.technology_stack):
+                continue
+            if profile.industry.strip().casefold() in {"healthcare", "finance"} and label in {
+                "sqli", "brute_force", "path_traversal"
+            }:
+                priority = 1
+        guidance[label] = f"P{priority}\n{action}"
+    return guidance
 ALLOWED_DB_SUFFIXES = {".db", ".sqlite", ".sqlite3"}
 DEFAULT_LOG_LIMIT = 5000
 TIME_RANGE_PRESETS = [
@@ -514,11 +543,22 @@ def main() -> None:
     trend_freq = resolve_trend_freq(trend_granularity, time_preset, start_time, end_time)
 
     try:
+        config = load_config(os.environ.get("HONEYPOT_CONFIG", _PROJECT_ROOT / "config/endpoints.yaml"))
+    except (OSError, ValueError, YAMLError) as exc:
+        st.error(f"無法讀取客戶設定：{exc}")
+        st.stop()
+    profile = config.customer_profile
+    guidance = profile_guidance(profile)
+    labels = tuple(guidance) if profile else None
+    if profile:
+        st.caption(f"客戶輪廓：{profile.industry} · {', '.join(profile.technology_stack)}。可疑統計僅計入相關告警。")
+    try:
         store = RequestStore(db_path)
-        summary = store.get_detection_summary(start_time=start_time, end_time=end_time)
-        endpoint_stats = store.get_endpoint_stats(start_time=start_time, end_time=end_time)
+        summary = store.get_detection_summary(start_time=start_time, end_time=end_time, relevant_labels=labels)
+        endpoint_stats = store.get_endpoint_stats(start_time=start_time, end_time=end_time, relevant_labels=labels)
         logs = store.fetch_logs(
             limit=DEFAULT_LOG_LIMIT,
+            relevant_labels=labels,
             start_time=start_time,
             end_time=end_time,
         )
@@ -564,6 +604,14 @@ def main() -> None:
                 [{"攻擊類型": k, "偵測次數": v} for k, v in by_label.items()]
             ).set_index("攻擊類型")
             st.bar_chart(label_df)
+            recommendations = sorted(by_label.keys() & guidance.keys(), key=guidance.__getitem__)
+            if recommendations:
+                st.markdown("#### 處置建議")
+                for label in recommendations:
+                    st.text(f"{label} · {guidance[label]}")
+            for label in by_label:
+                if label in ATTACK_CONTEXT:
+                    st.caption(f"{label} · {ATTACK_CONTEXT[label]}")
         else:
             st.info("目前尚無偵測到的攻擊紀錄。")
 
