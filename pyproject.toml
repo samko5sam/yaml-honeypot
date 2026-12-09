@@ -20,7 +20,7 @@ dependencies = [
 [project.optional-dependencies]
 dev = [
     "pytest==9.2.0",
-    "httpx2>=0.28.1",
+    "httpx2==2.18.0",
 ]
 
 [tool.setuptools.packages.find]
