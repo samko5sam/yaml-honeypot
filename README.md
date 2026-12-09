@@ -4,10 +4,12 @@
 
 ## 核心功能
 - **YAML 動態生成誘餌 API**：透過 [`config/endpoints.yaml`](config/endpoints.yaml) 自訂路徑、HTTP Method、回傳狀態碼與假回應（預設內建 `/login`、`/users`、`/admin` 及未定義路徑的 Fallback 回應）。
-- **自動記錄與攻擊偵測**：將每筆請求的來源 IP、路徑、Query 參數、Headers 與 Body 存入 SQLite，並即時標記三類可疑行為：
+- **自動記錄與攻擊偵測**：將每筆請求的來源 IP、路徑、Query 參數、Headers 與 Body 存入 SQLite，並即時標記下列可疑行為：
   - **SQL Injection（SQLi）**
   - **路徑穿越（Path Traversal）**
   - **高頻重複登入嘗試（Brute-force）**
+  - **跨站腳本（XSS）、命令注入、伺服器端請求偽造（SSRF）**：儀表板以 MITRE ATT&CK `T1190` 標示疑似探測公開服務弱點的請求。
+  - **掃描工具指紋**：依 User-Agent 辨識已知工具，對應主動掃描 `T1595`。技術編號與說明顯示在攻擊分類圖下方。
 - **情資儀表板與 CSV 匯出**：內建 Streamlit 儀表板，顯示總請求數、可疑比例、攻擊分類、熱門探測路徑、時間趨勢圖，並支援篩選與 CSV 下載。
 
 ---
@@ -88,6 +90,22 @@ endpoints:
 ```bash
 docker compose restart honeypot
 ```
+
+### 客戶輪廓與處置建議（選用）
+
+攻擊分類圖下方的「處置建議」會顯示已偵測類別的建議與預設優先順序。若要依產業和技術堆疊篩選告警並調整優先順序，可在同一份 YAML 中加入頂層的 `customer_profile`。
+
+```yaml
+customer_profile:
+  industry: healthcare
+  technology_stack: [postgresql, login]
+```
+
+此例會標示 SQLi、重複登入與掃描工具指紋。攻擊分類圖下方列出告警與優先順序（P1 最高），下一行顯示處置建議。例如，`postgresql` 讓 SQLi 成為相關告警，`healthcare` 將其提高至 P1，建議檢查資料庫存取紀錄並採用參數化查詢。
+
+技術堆疊可填產品名稱或功能標籤，例如 `sql`、`html`、`shell`、`outbound-http`、`filesystem`、`auth`。掃描工具指紋適用於所有輪廓。產業填入 `healthcare` 或 `finance` 時，相關的 SQLi、路徑穿越與重複登入告警會提高至 P1。輪廓套用於查詢時的可疑統計、明細標籤與 CSV，SQLite 保留完整偵測紀錄。
+
+本機執行時，存檔後重新整理儀表板即可套用至歷史資料。使用預設 Docker Compose 時，儀表板讀取映像檔內的設定；修改輪廓後執行 `docker compose up -d --build dashboard`。使用 Coolify 自訂輪廓時，請將同一份 YAML 掛載至 dashboard 容器的 `/app/config/endpoints.yaml`。
 
 ---
 

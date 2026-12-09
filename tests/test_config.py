@@ -18,6 +18,14 @@ def test_invalid_endpoint_status_code():
         EndpointConfig(path="/users", status_code=999)
 
 
+def test_optional_customer_profile():
+    assert HoneypotConfig().customer_profile is None
+    profile = {"industry": "finance", "technology_stack": [" PostgreSQL ", "postgresql"]}
+    assert HoneypotConfig(customer_profile=profile).customer_profile.technology_stack == ["postgresql"]
+    with pytest.raises(ValidationError):
+        HoneypotConfig(customer_profile={**profile, "technology_stack": [" "]})
+
+
 def test_empty_endpoint_path():
     with pytest.raises(ValidationError):
         EndpointConfig(path="")
