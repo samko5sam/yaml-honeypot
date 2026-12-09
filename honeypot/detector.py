@@ -3,12 +3,57 @@
 from __future__ import annotations
 
 import json
+import ipaddress
 import re
-from urllib.parse import parse_qsl, unquote
+from urllib.parse import parse_qsl, unquote, urlsplit
 
 from honeypot.models import DetectionConfig, DetectionResult, RequestEvent
 
 LOGIN_THRESHOLD_RULE = "login_threshold_exceeded"
+
+# These describe the apparent purpose of incoming probes, not their outcome.
+ATTACK_CONTEXT = {
+    "xss": "T1190: Possible attempt to inject browser script through a public application.",
+    "command_injection": "T1190: Possible attempt to pass a shell command through a public application.",
+    "ssrf": "T1190: Possible attempt to make a public application contact an internal service.",
+    "scanner": "T1595: The User-Agent identifies a known active scanning tool.",
+}
+
+XSS_PATTERNS = [
+    ("xss_script_tag", re.compile(r"<script(?=[\s/>])", re.I)),
+    ("xss_event_attribute", re.compile(r"<[a-z][\w:-]*\s+[^<>]{0,512}?\bon(?:error|load|click)\s*=", re.I)),
+]
+COMMAND_PATTERNS = [
+    ("shell_command_separator", re.compile(
+        r"(?:&&|\|\||[;|]|\$\()\s*(?:/usr/bin/|/bin/)?"
+        r"(?:whoami|uname|id|bash|sh|powershell|cmd\.exe)(?=\s|[)|;&]|$)", re.I
+    )),
+]
+SCANNER_PATTERNS = [
+    ("scanner_user_agent", re.compile(r"\b(?:nikto|sqlmap|nuclei|nmap scripting engine)\b", re.I)),
+]
+INTERNAL_NETWORKS = tuple(ipaddress.ip_network(prefix) for prefix in (
+    "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "fc00::/7",
+))
+
+
+def _internal_url(field: str) -> bool:
+    """Recognize explicit internal HTTP destinations without resolving or fetching them."""
+    value = field.strip()
+    if not value.lower().startswith(("http://", "https://")):
+        return False
+    try:
+        host = (urlsplit(value).hostname or "").lower().rstrip(".")
+        if host == "localhost" or host.endswith(".localhost"):
+            return True
+        address = ipaddress.ip_address(host)
+    except ValueError:
+        return False
+    if isinstance(address, ipaddress.IPv6Address) and address.ipv4_mapped:
+        address = address.ipv4_mapped
+    return address.is_loopback or address.is_link_local or any(
+        address in network for network in INTERNAL_NETWORKS
+    )
 
 SQLI_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
     (
@@ -169,6 +214,21 @@ def analyze_request(
     )
     if traversal_match is not None:
         results.append(traversal_match)
+
+    agents = [value for key, value in event.headers.items() if key.lower() == "user-agent"]
+    for label, patterns, candidates in (
+        ("xss", XSS_PATTERNS, fields),
+        ("command_injection", COMMAND_PATTERNS, fields),
+        ("scanner", SCANNER_PATTERNS, agents),
+    ):
+        match = _detect_pattern(candidates, patterns, label, label)
+        if match:
+            match.detail = ATTACK_CONTEXT[label]
+            results.append(match)
+    if any(_internal_url(field) for field in fields):
+        results.append(DetectionResult(
+            label="ssrf", matched_rule="internal_http_destination", detail=ATTACK_CONTEXT["ssrf"]
+        ))
 
     if is_login_attempt(event, cfg):
         repeated_login = detect_repeated_login(event.client_ip, recent_login_count + 1, cfg)

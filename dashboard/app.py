@@ -19,6 +19,7 @@ _PROJECT_ROOT = Path(__file__).resolve().parent.parent
 if str(_PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(_PROJECT_ROOT))
 
+from honeypot.detector import ATTACK_CONTEXT
 from honeypot.storage import RequestStore
 
 DEFAULT_DATA_DIR = _PROJECT_ROOT / "data"
@@ -564,6 +565,9 @@ def main() -> None:
                 [{"攻擊類型": k, "偵測次數": v} for k, v in by_label.items()]
             ).set_index("攻擊類型")
             st.bar_chart(label_df)
+            for label in by_label:
+                if label in ATTACK_CONTEXT:
+                    st.caption(f"{label} · {ATTACK_CONTEXT[label]}")
         else:
             st.info("目前尚無偵測到的攻擊紀錄。")
 
