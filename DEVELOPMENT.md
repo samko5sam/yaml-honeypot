@@ -74,6 +74,8 @@ streamlit run dashboard/app.py   # 側邊欄將 DB 路徑改為 data/eval.db
 
 現有標記資料集評估 SQLi、路徑穿越與重複登入。四種新增偵測的 ATT&CK 對應由 `tests/test_detector.py` 驗證；客戶輪廓的 YAML 驗證與歷史告警篩選分別由 `tests/test_config.py` 和 `tests/test_dashboard.py` 涵蓋。
 
+執行 `python -m pytest tests/test_intelligence.py -v` 可單獨驗證 IP 情資。測試使用暫存的合成資料檔，涵蓋 IPv4／IPv6 正規化、損壞或過期名單、時間戳處理、STIX 物件關聯及儀表板下載按鈕。本機資料檔的安裝與更新步驟見 [README 的來源 IP 情資與分享](README.md#來源-ip-情資與分享)。
+
 ---
 
 ## 4. 發布 Docker 映像檔至 GHCR
@@ -95,7 +97,8 @@ git push origin v0.1.0
 .
 ├── config/endpoints.yaml        # 誘餌 API 路由、偵測門檻與選用的客戶輪廓
 ├── honeypot/                    # 蜜罐核心套件（FastAPI / 偵測 / SQLite）
-├── dashboard/app.py             # Streamlit 情資儀表板與 CSV 匯出
+│   └── intelligence.py          # 本機 IP 情資查詢、防火牆清單與 STIX 2.1 序列化
+├── dashboard/app.py             # Streamlit 情資儀表板、明細篩選與下載
 ├── scripts/                     # 效能評估腳本與標記測試集
 ├── tests/                       # pytest 單元與端對端測試
 ├── Dockerfile                   # 容器映像檔定義

@@ -21,16 +21,22 @@ ATTACK_CONTEXT = {
 
 XSS_PATTERNS = [
     ("xss_script_tag", re.compile(r"<script(?=[\s/>])", re.I)),
-    ("xss_event_attribute", re.compile(r"<[a-z][\w:-]*\s+[^<>]{0,512}?\bon(?:error|load|click)\s*=", re.I)),
+    ("xss_event_attribute", re.compile(
+        r"<[a-z][\w:-]*(?:\s+(?!(?:onerror|onload|onclick)\s*=)[^\s=<>/'\"]++"
+        r"(?:\s*=\s*(?:\"[^\"]*\"|'[^']*'|[^\s<>\"']++))?)*"
+        r"\s+on(?:error|load|click)\s*=", re.I
+    )),
 ]
 COMMAND_PATTERNS = [
     ("shell_command_separator", re.compile(
         r"(?:&&|\|\||[;|]|\$\()\s*(?:/usr/bin/|/bin/)?"
-        r"(?:whoami|uname|id|bash|sh|powershell|cmd\.exe)(?=\s|[)|;&]|$)", re.I
+        r"(?:id(?=\s*(?:$|[)|;&]|-))|whoami|uname|bash|sh|powershell|cmd\.exe)(?=\s|[)|;&]|$)", re.I
     )),
 ]
 SCANNER_PATTERNS = [
-    ("scanner_user_agent", re.compile(r"\b(?:nikto|sqlmap|nuclei|nmap scripting engine)\b", re.I)),
+    ("scanner_user_agent", re.compile(
+        r"(?:^|[\s(;])(?:nikto|sqlmap|nuclei|nmap scripting engine)(?=$|[/\s;)])", re.I
+    )),
 ]
 INTERNAL_NETWORKS = tuple(ipaddress.ip_network(prefix) for prefix in (
     "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "fc00::/7",
@@ -43,7 +49,10 @@ def _internal_url(field: str) -> bool:
     if not value.lower().startswith(("http://", "https://")):
         return False
     try:
-        host = (urlsplit(value).hostname or "").lower().rstrip(".")
+        parsed = urlsplit(value)
+        # Accessing port validates both its numeric form and its range.
+        _ = parsed.port
+        host = (parsed.hostname or "").lower().rstrip(".")
         if host == "localhost" or host.endswith(".localhost"):
             return True
         address = ipaddress.ip_address(host)

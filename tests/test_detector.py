@@ -20,6 +20,13 @@ from honeypot.storage import RequestStore, process_request
     ("https://localhost.example.org/", "Mozilla/5.0", {}),
     ("nikto", "curl/8", {}),
     ("<scripture> sample; identity", "", {}),
+    ("Order accepted; id is available", "", {}),
+    ("<button data-onclick=disabled>", "", {}),
+    ('<a title="example onclick=demo">', "", {}),
+    ('<img title="profile" onload=', "", {"xss": "T1190"}),
+    ("http://localhost:invalid/", "", {}),
+    ("http://localhost:99999/", "", {}),
+    ("", "Example-Nuclei-Viewer/1.0", {}),
 ])
 def test_probe_context(value, agent, expected):
     event = RequestEvent(method="GET", path="/", query_params={"input": value},
