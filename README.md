@@ -11,6 +11,7 @@
   - **跨站腳本（XSS）、命令注入、伺服器端請求偽造（SSRF）**：儀表板以 MITRE ATT&CK `T1190` 標示疑似探測公開服務弱點的請求。
   - **掃描工具指紋**：依 User-Agent 辨識已知工具，對應主動掃描 `T1595`。技術編號與說明顯示在攻擊分類圖下方。
 - **情資儀表板與 CSV 匯出**：內建 Streamlit 儀表板，顯示總請求數、可疑比例、攻擊分類、熱門探測路徑、時間趨勢圖，並支援篩選與 CSV 下載。
+- **公開來源 IP 情資**：查詢國家代碼、ASN 與已知惡意標記，並支援防火牆清單及 STIX 2.1 下載。
 
 ---
 
@@ -108,6 +109,27 @@ customer_profile:
 本機執行時，存檔後重新整理儀表板即可套用至歷史資料。使用預設 Docker Compose 時，儀表板讀取映像檔內的設定；修改輪廓後執行 `docker compose up -d --build dashboard`。使用 Coolify 自訂輪廓時，請將同一份 YAML 掛載至 dashboard 容器的 `/app/config/endpoints.yaml`。
 
 ---
+
+## 來源 IP 情資與分享
+
+在請求明細下方開啟「分析目前篩選範圍的公開 IP」，即可查看來源的國家代碼、自治系統編號（ASN）及 Feodo Tracker 名單狀態。分析沿用目前的時間、輪廓與明細篩選，僅處理畫面載入的請求。國家代碼來自網路位址登記資料，不能用來判定個人所在地。
+
+在 PowerShell 從專案根目錄下載兩份公開資料。預設 Docker Compose 與本機儀表板共用 `data/`。先下載至暫存檔，成功後再替換，接著重新整理頁面：
+
+```powershell
+New-Item -ItemType Directory -Force data | Out-Null
+curl.exe -fL https://api.iptoasn.com/data/ip2asn-combined.tsv.gz -o data/ip2asn.tmp
+if ($LASTEXITCODE -eq 0) { Move-Item -Force data/ip2asn.tmp data/ip2asn-combined.tsv.gz }
+curl.exe -fL https://feodotracker.abuse.ch/downloads/ipblocklist.txt -o data/feodo.tmp
+if ($LASTEXITCODE -eq 0) { Move-Item -Force data/feodo.tmp data/ipblocklist.txt }
+```
+
+儀表板在本機查詢資料檔。Feodo 名單以檔案修改時間判定新鮮度，滿 24 小時即視為過期。名單過期、無法讀取或時間在未來時，惡意標記顯示「未知」。請定期更新名單並重新整理頁面。回送、內網與無效位址會略過，僅使用 localhost 測試時可能沒有可匯出的項目。
+
+若畫面顯示「目前篩選範圍沒有可分享的公開 IP」，請確認選取的資料庫含公開來源，並檢查時間、攻擊類別與關鍵字篩選。可疑但未列名的公開來源仍可匯出 STIX 觀測；只有有效名單命中時才會啟用防火牆清單下載。
+
+- **防火牆清單**每行一個 IP，只收錄目前篩選範圍內、且被有效 Feodo 名單列出的公開來源。
+- **STIX 2.1** 將可疑或已列名來源匯出為 IP 與觀測物件，包含觀測次數及時間。已列名來源另附 Indicator 與來源連結。匯出內容僅含來源情資，不含請求標頭、路徑或本文。
 
 ## 環境變數說明
 

@@ -15,6 +15,9 @@ venv/
 *.sqlite3
 data/*.db
 data/*.csv
+data/ip2asn-combined.tsv.gz
+data/ipblocklist.txt
+data/pytest-intel-*/
 
 # Testing & tooling
 .pytest_cache/

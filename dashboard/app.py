@@ -21,6 +21,7 @@ if str(_PROJECT_ROOT) not in sys.path:
 
 from honeypot.detector import ATTACK_CONTEXT
 from honeypot.config_loader import load_config
+from honeypot.intelligence import enrich_sources, export_intelligence
 from honeypot.models import CustomerProfile
 from yaml import YAMLError
 from honeypot.storage import RequestStore
@@ -679,6 +680,27 @@ def main() -> None:
             file_name="honeypot_logs.csv",
             mime="text/csv",
         )
+        st.subheader("來源 IP 情資與分享")
+        if st.toggle("分析目前篩選範圍的公開 IP"):
+            now = datetime.now(timezone.utc)
+            sources, warnings = enrich_sources(filtered_df.to_dict("records"), DEFAULT_DATA_DIR, now)
+            for message in warnings:
+                st.warning(message)
+            if sources:
+                st.dataframe(pd.DataFrame([{
+                    "來源 IP": row["ip"], "國家代碼": row["country"] or "未知",
+                    "ASN": f"AS{row['asn']}" if row["asn"] else "未知",
+                    "Feodo Tracker": {True: "已列名", False: "未列名", None: "未知"}[row["listed"]],
+                    "請求數": row["count"], "可疑請求數": row["suspicious"],
+                } for row in sources]), hide_index=True, width="stretch")
+                blocklist, bundle = export_intelligence(sources, now)
+                st.caption("防火牆清單只含 Feodo 已列名的來源。STIX 也包含本機標記可疑的來源觀測。")
+                st.download_button("下載防火牆 IP 清單", blocklist, "blocklist.txt", "text/plain",
+                                   disabled=not blocklist)
+                st.download_button("下載 STIX 2.1", bundle, "intelligence.json", "application/json",
+                                   disabled=not any(row["listed"] or row["suspicious"] for row in sources))
+            else:
+                st.info("目前篩選範圍沒有可分享的公開 IP。")
     else:
         st.info("尚無請求紀錄可顯示或匯出。")
 
