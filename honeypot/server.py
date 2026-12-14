@@ -13,6 +13,7 @@ from typing import Any
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse, PlainTextResponse, Response
 
+from honeypot.ai_respond import build_responder
 from honeypot.config_loader import load_config
 from honeypot.models import SUPPORTED_METHODS, RequestEvent
 from honeypot.storage import RequestStore, process_request
@@ -88,6 +89,8 @@ def create_app(
     )
     app.state.honeypot_config = config
     app.state.request_store = store
+    profile = config.customer_profile
+    responder = build_responder(store, profile.industry if profile else "general")
 
     async def handle_and_respond(
         request: Request,
@@ -187,6 +190,15 @@ def create_app(
                 is_defined=True,
                 headers={"Allow": ", ".join(sorted(allowed))},
             )
+        if responder is not None:
+            generated = await asyncio.to_thread(responder.respond, request.method, normalized)
+            if generated is not None:
+                return await handle_and_respond(
+                    request=request,
+                    status_code=generated[0],
+                    payload=generated[1],
+                    is_defined=False,
+                )
         return await handle_and_respond(
             request=request,
             status_code=config.fallback.status_code,

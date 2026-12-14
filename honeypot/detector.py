@@ -16,6 +16,7 @@ ATTACK_CONTEXT = {
     "xss": "T1190: Possible attempt to inject browser script through a public application.",
     "command_injection": "T1190: Possible attempt to pass a shell command through a public application.",
     "ssrf": "T1190: Possible attempt to make a public application contact an internal service.",
+    "enumeration": "T1595: 同一來源在短時間內嘗試多個不存在的路徑，可能是路徑列舉。",
     "scanner": "T1595: 請求的 User-Agent 標頭含有已知掃描工具的名稱，可能是主動掃描。",
 }
 

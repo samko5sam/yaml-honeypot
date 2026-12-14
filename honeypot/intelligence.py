@@ -76,7 +76,8 @@ def enrich_sources(logs: Iterable[dict], directory: Path, now: datetime) -> tupl
         row["first"] = min(row["first"], timestamp)
         row["last"] = max(row["last"], timestamp)
         row["count"] += 1
-        row["suspicious"] += int(log["is_suspicious"])
+        # An AI-only verdict is unconfirmed, so it is not shared as suspicious.
+        row["suspicious"] += int(log["is_suspicious"] and log.get("labels") != "ai_suspicious")
     warnings = []
     if invalid_times:
         warnings.append(f"已略過 {invalid_times} 筆時間戳無效的公開 IP 紀錄。")

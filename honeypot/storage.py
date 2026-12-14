@@ -136,6 +136,33 @@ class RequestStore:
             self._insert_detections(conn, request_id, detections)
         return request_id
 
+    def flag_enumeration(
+        self, request_id: int, event: RequestEvent, config: DetectionConfig
+    ) -> DetectionResult | None:
+        """Label a source that tries many different undefined paths in a short time."""
+        reference = self._normalize_utc(event.timestamp)
+        cutoff = _shift_utc(reference, -config.enumeration_window_seconds)
+        with closing(self._connect()) as conn, conn:
+            count = conn.execute(
+                """
+                SELECT COUNT(DISTINCT rtrim(path, '/')) FROM requests
+                WHERE client_ip = ? AND is_defined_endpoint = 0
+                  AND path NOT IN ('/', '/favicon.ico', '/robots.txt')
+                  AND timestamp BETWEEN ? AND ?
+                """,
+                (event.client_ip, cutoff.isoformat(), reference.isoformat()),
+            ).fetchone()[0]
+            if count < config.enumeration_threshold:
+                return None
+            match = DetectionResult(
+                label="enumeration",
+                matched_rule="many_undefined_paths",
+                detail=(f"IP {event.client_ip} tried {count} undefined paths "
+                        f"within {config.enumeration_window_seconds}s"),
+            )
+            self._insert_detections(conn, request_id, [match])
+        return match
+
     def _insert_request(self, conn: sqlite3.Connection, event: RequestEvent) -> int:
         cursor = conn.execute(
             """
@@ -409,5 +436,9 @@ def process_request(
     if is_login_attempt(event, cfg):
         store._log_login_attempt(event, detections, cfg)
     else:
-        store.log_request(event, detections)
+        request_id = store.log_request(event, detections)
+        if not event.is_defined_endpoint:
+            match = store.flag_enumeration(request_id, event, cfg)
+            if match is not None:
+                detections.append(match)
     return detections
