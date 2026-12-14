@@ -8,6 +8,7 @@
   - **SQL Injection（SQLi）**
   - **路徑穿越（Path Traversal）**
   - **高頻重複登入嘗試（Brute-force）**
+  - **路徑列舉（Enumeration）**：同一來源 60 秒內嘗試 5 個以上不同的未定義路徑。
   - **跨站腳本（XSS）、命令注入、伺服器端請求偽造（SSRF）**：儀表板以 MITRE ATT&CK `T1190` 標示疑似探測公開服務弱點的請求。
   - **掃描工具指紋**：依 User-Agent 辨識已知工具，對應主動掃描 `T1595`。技術編號與說明顯示在攻擊分類圖下方。
 - **情資儀表板與 CSV 匯出**：內建 Streamlit 儀表板，顯示總請求數、可疑比例、攻擊分類、熱門探測路徑、時間趨勢圖，並支援篩選與 CSV 下載。
@@ -169,3 +170,20 @@ streamlit run dashboard/app.py
 ## 參與開發與測試
 
 想修改程式、執行 `pytest` 自動化測試、跑偵測效能評估（TPR / FPR）或發布新版本映像檔，請參閱 **[開發者指南（DEVELOPMENT.md）](DEVELOPMENT.md)**。
+
+## AI 二次檢查（選用）
+
+規則沒有命中的請求，可交給 Claude 再檢查一次，可疑者標記為 `ai_suspicious`，需人工確認。
+啟用後，請求內容（已移除常見的密碼、Token、Cookie 欄位）會送到 Anthropic API，並產生 API 費用。
+每 60 秒最多檢查 20 筆最新請求。AI 可能誤判，也可能被請求內容中的指令誤導。
+
+1. 在 `.env` 填入 `ANTHROPIC_API_KEY`
+2. `docker compose --profile ai up -d --build`
+
+比較加入 AI 前後的效果：`python -m scripts.evaluate_ai holdout.json`
+
+## AI 即時假回應（選用）
+
+在 `.env` 設定 `AI_LIVE_RESPONSES=1` 與 `ANTHROPIC_API_KEY`，未定義的 GET/POST 路徑會由 Claude 產生假回應。
+只會送出方法與過濾後的路徑；相同路徑沿用快取，每日呼叫次數上限為 `AI_LIVE_DAILY_LIMIT`。
+超過上限或 API 失敗時回到 fallback。首次回應較慢，且 API 金鑰位於對外服務中，請使用有額度限制的專用金鑰。

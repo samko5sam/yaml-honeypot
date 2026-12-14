@@ -36,6 +36,8 @@ PROFILE_RULES = {
     "ssrf": ("outbound-http requests httpx webhook", 2, "檢查伺服器的對外連線紀錄，並限制應用程式可連線的目的地。"),
     "path_traversal": ("filesystem nginx apache", 2, "檢查檔案存取紀錄，並將可讀取的檔案限制在指定目錄內。"),
     "brute_force": ("auth login oauth oidc", 2, "檢查登入失敗紀錄，限制登入嘗試頻率，並啟用多因素驗證。"),
+    "ai_suspicious": ("", 3, "AI 標記的請求可能誤判，請人工檢視內容後再決定是否處置。"),
+    "enumeration": ("", 3, "檢查該來源嘗試過的路徑，確認是否有敏感檔案或未公開的服務。"),
     "scanner": ("", 3, "檢查來源 IP 存取過哪些路徑，並確認對外開放的服務是否都需要公開。"),
 }
 

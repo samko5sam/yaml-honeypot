@@ -54,6 +54,8 @@ class DetectionConfig(BaseModel):
     login_path: str = "/login"
     login_threshold: int = Field(default=5, gt=0)
     login_window_seconds: int = Field(default=60, gt=0)
+    enumeration_threshold: int = Field(default=5, gt=1)
+    enumeration_window_seconds: int = Field(default=60, gt=0)
 
 class ServerConfig(BaseModel):
     """Configuraton for honeypot server settings"""

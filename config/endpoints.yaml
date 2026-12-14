@@ -1,7 +1,7 @@
 # Local demo profile. Comment out this block to show all detection categories.
 customer_profile:
   industry: healthcare
-  technology_stack: [login]
+  technology_stack: [login, sql]
 # Other supported capability tags: sql, html, shell, outbound-http, filesystem, auth.
 # Scanner fingerprints apply to every exposed honeypot.
 server:
