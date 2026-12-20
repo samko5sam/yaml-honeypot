@@ -93,6 +93,63 @@ endpoints:
 docker compose restart honeypot
 ```
 
+### 有狀態的誘餌：假登入與 session（選用）
+
+預設的 endpoint 是無狀態的：不論先前發生什麼，每次都回固定內容。若想讓誘餌更像真系統，可設定假登入與受保護端點，讓駭客「登入成功」後看到不同資料：
+
+```yaml
+session:
+  ttl_seconds: 1800      # 假 token 有效期
+  cookie_name: "session" # 發給對方的 cookie 名稱
+  token_format: "jwt"    # opaque（預設）或 jwt 形狀的誘餌 token
+  issuer: "acme-health-api"
+
+endpoints:
+  - path: "/login"
+    method: "POST"
+    status_code: 401          # 帳密錯誤時的回應
+    response:
+      error: "Invalid credentials"
+    login:
+      credentials:           # 誘餌帳密，非真實憑證
+        - username: "admin"
+          password: "admin"
+          role: "admin"
+        - username: "editor"
+          password: "editor"
+          role: "editor"
+      success_status_code: 200
+      success_response:
+        token: "$SESSION_TOKEN"   # 自動替換為隨機 token
+        user:
+          username: "$USERNAME"  # 自動替換為登入的帳號
+          role: "$ROLE"
+  - path: "/admin"
+    method: "GET"
+    status_code: 200             # 帶有效 token 時的回應
+    response:
+      admin: true
+      signed_in_as: "$USERNAME"
+    headers:
+      X-Node: "api-prod-01.internal"
+    requires_auth: true
+    roles: ["admin"]             # 只有 admin 角色能通過
+    unauthorized_status_code: 403
+    unauthorized_response:
+      error: "Forbidden: admin token required"
+    forbidden_response:
+      error: "Insufficient privileges"
+```
+
+- 帳密符合 `login.credentials` 時，伺服器回傳 `success_response` 並附上 `Set-Cookie`；之後的請求帶 `Authorization: Bearer <token>`、cookie、`X-API-Key` 或 body 中的 `token` 欄位即可通過驗證。
+- `requires_auth: true` 的端點在沒有有效 session 時回 `unauthorized_response`；有效時回 `response`（或 `authenticated_response`）。
+- `roles: ["admin"]` 會依登入帳號的 `role` 再篩一層：角色不符回 `forbidden_response`。`editor`／`admin` 兩種誘餌帳號可示範差異。
+- `authenticated_response` 也可用在不需要登入的端點：未登入看到公開版本，登入後看到私人版本。
+- 回應內容與 `headers` 支援佔位符：`$SESSION_TOKEN`、`$USERNAME`、`$ROLE`、`$SESSION_EXPIRES`、`$CLIENT_IP`、`$NOW`、`$REQUEST_ID`。
+- 頂層 `server.headers` 可覆寫所有回應的 `Server` 等指紋標頭（搭配 `uvicorn --no-server-header`）。
+- session 只存在伺服器記憶體中，重啟即失效，且數量有上限（`max_sessions`）。範例 YAML 的帳密、金鑰與內部主機名稱全是虛構誘餌，不是真實憑證。
+- AI 即時假回應也會收到「是否已登入」，對未定義路徑給出與身分一致的回應。
+
 ### 客戶輪廓與處置建議（選用）
 
 攻擊分類圖下方的「處置建議」會顯示已偵測類別的建議與預設優先順序。若要依產業和技術堆疊篩選告警並調整優先順序，可在同一份 YAML 中加入頂層的 `customer_profile`。
@@ -159,7 +216,7 @@ pip install -e ".[dev]"        # 若僅需啟動服務不跑測試，可改用 p
 pytest tests/ -v
 
 # 終端機 1：啟動 API 蜜罐
-uvicorn honeypot.server:app --host 0.0.0.0 --port 8000
+uvicorn honeypot.server:app --host 0.0.0.0 --port 8000 --no-server-header
 
 # 終端機 2：啟動儀表板
 streamlit run dashboard/app.py

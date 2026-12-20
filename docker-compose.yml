@@ -15,7 +15,7 @@ services:
     volumes:
       - ./config:/app/config:ro
       - ./data:/app/data
-    command: ["uvicorn", "honeypot.server:app", "--host", "0.0.0.0", "--port", "8000"]
+    command: ["uvicorn", "honeypot.server:app", "--host", "0.0.0.0", "--port", "8000", "--no-server-header"]
     healthcheck:
       test: ["CMD", "python", "-c", "import socket; s = socket.create_connection(('127.0.0.1', 8000), 2); s.close()"]
       interval: 30s

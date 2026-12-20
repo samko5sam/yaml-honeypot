@@ -37,6 +37,30 @@ def test_unsafe_paths_and_bad_answers_use_fallback(tmp_path):
     assert responder.respond("GET", "/x") is None
 
 
+def test_authenticated_answers_are_cached_separately(tmp_path):
+    client = FakeClient()
+    responder = LiveResponder(RequestStore(tmp_path / "a.db"), client)
+    assert responder.respond("GET", "/api/patients") == (200, {"patients": []})
+    assert responder.respond("GET", "/api/patients", True) == (200, {"patients": []})
+    assert client.calls == 2  # authenticated answer was not served from the anonymous cache
+    assert responder.respond("GET", "/api/patients") == (200, {"patients": []})
+    assert client.calls == 2
+
+
+def test_legacy_cache_schema_is_replaced_safely(tmp_path):
+    from contextlib import closing
+
+    store = RequestStore(tmp_path / "a.db")
+    with closing(store._connect()) as conn, conn:
+        conn.execute("CREATE TABLE ai_responses (method TEXT, path TEXT, "
+                     "status_code INTEGER, body TEXT, PRIMARY KEY (method, path))")
+        conn.execute("INSERT INTO ai_responses VALUES ('GET', '/old', 200, '{}')")
+    responder = LiveResponder(store, FakeClient())
+    # A second worker starting against the migrated database must not fail.
+    LiveResponder(store, FakeClient())
+    assert responder.respond("GET", "/api/patients") == (200, {"patients": []})
+
+
 def test_server_serves_generated_answer_and_logs_it(tmp_path, monkeypatch):
     monkeypatch.setattr(
         "honeypot.server.build_responder",

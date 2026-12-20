@@ -3,11 +3,43 @@
 from __future__ import annotations
 
 from datetime import datetime, timezone
-from typing import Any
+from typing import Any, Literal
 
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, Field, field_validator, model_validator
 
 SUPPORTED_METHODS = {"GET", "POST", "PUT", "DELETE", "PATCH", "HEAD", "OPTIONS"}
+
+ResponsePayload = dict[str, Any] | list[Any] | str
+
+
+class Credential(BaseModel):
+    """One decoy username/password pair that makes a fake login succeed."""
+
+    username: str = Field(min_length=1)
+    password: str = Field(min_length=1)
+    role: str = Field(default="user", min_length=1)
+
+
+class LoginConfig(BaseModel):
+    """Makes an endpoint behave like a login form that can issue a session."""
+
+    credentials: list[Credential] = Field(default_factory=list)
+    username_fields: list[str] = Field(default_factory=lambda: ["username", "user", "email"])
+    password_fields: list[str] = Field(default_factory=lambda: ["password", "pass", "pwd"])
+    success_status_code: int = Field(default=200, ge=100, le=599)
+    success_response: ResponsePayload | None = None
+    failure_status_code: int | None = Field(default=None, ge=100, le=599)
+
+
+class SessionConfig(BaseModel):
+    """Settings for the in-memory decoy sessions issued after a fake login."""
+
+    ttl_seconds: int = Field(default=1800, gt=0)
+    max_sessions: int = Field(default=1000, gt=0)
+    cookie_name: str = Field(default="session", min_length=1)
+    cookie_secure: bool = False
+    token_format: Literal["opaque", "jwt"] = "opaque"
+    issuer: str = Field(default="api", min_length=1)
 
 
 class EndpointConfig(BaseModel):
@@ -16,7 +48,20 @@ class EndpointConfig(BaseModel):
     path: str
     method: str = "GET"
     status_code: int = Field(default=200, ge=100, le=599)
-    response: dict[str, Any] | list[Any] | str = Field(default_factory=dict)
+    response: ResponsePayload = Field(default_factory=dict)
+    headers: dict[str, str] = Field(default_factory=dict)
+    login: LoginConfig | None = None
+    requires_auth: bool = False
+    roles: list[str] | None = None
+    unauthorized_status_code: int = Field(default=401, ge=100, le=599)
+    unauthorized_response: ResponsePayload = Field(
+        default_factory=lambda: {"error": "Authentication required"}
+    )
+    forbidden_status_code: int = Field(default=403, ge=100, le=599)
+    forbidden_response: ResponsePayload = Field(
+        default_factory=lambda: {"error": "Insufficient privileges"}
+    )
+    authenticated_response: ResponsePayload | None = None
 
     @field_validator("path")
     @classmethod
@@ -37,6 +82,13 @@ class EndpointConfig(BaseModel):
         if upper not in SUPPORTED_METHODS:
             raise ValueError(f"Unsupported HTTP method: {value}")
         return upper
+
+    @model_validator(mode="after")
+    def check_auth_options(self) -> "EndpointConfig":
+        """Reject ambiguous combinations of login and auth requirements."""
+        if self.login is not None and (self.requires_auth or self.roles):
+            raise ValueError("An endpoint cannot be both a login and require auth")
+        return self
 
 
 class FallbackConfig(BaseModel):
@@ -60,6 +112,7 @@ class DetectionConfig(BaseModel):
 class ServerConfig(BaseModel):
     """Configuraton for honeypot server settings"""
     max_body_size: int = Field(default=1024 * 1024, gt=0)  # Default to 1 MB
+    headers: dict[str, str] = Field(default_factory=dict)
 
 
 class CustomerProfile(BaseModel):
@@ -81,6 +134,7 @@ class HoneypotConfig(BaseModel):
     customer_profile: CustomerProfile | None = None
     server: ServerConfig = Field(default_factory=ServerConfig)
     detection: DetectionConfig = Field(default_factory=DetectionConfig)
+    session: SessionConfig = Field(default_factory=SessionConfig)
     fallback: FallbackConfig = Field(default_factory=FallbackConfig)
     endpoints: list[EndpointConfig] = Field(default_factory=list)
 

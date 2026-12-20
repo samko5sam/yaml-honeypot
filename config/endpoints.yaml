@@ -1,11 +1,17 @@
-# Local demo profile. Comment out this block to show all detection categories.
+# Every account, password, key and internal host name below is invented decoy
+# data for the honeypot. None of it is a real credential.
 customer_profile:
   industry: healthcare
-  technology_stack: [login, sql]
+  technology_stack: [login, sql, auth]
 # Other supported capability tags: sql, html, shell, outbound-http, filesystem, auth.
 # Scanner fingerprints apply to every exposed honeypot.
 server:
   max_body_size: 1048576  # Maximum request bpdy size in bytes (1 MiB)
+  # Fingerprint a typical reverse-proxied web app instead of uvicorn.
+  headers:
+    Server: "nginx/1.24.0"
+    X-Powered-By: "Express"
+    X-Backend: "api-prod-03.acme-health.internal"
 
 
 detection:
@@ -13,17 +19,52 @@ detection:
   login_threshold: 5
   login_window_seconds: 60
 
+# In-memory decoy sessions: a fake login issues a token that later requests
+# can present. Disable stateful behavior by removing `login`, `requires_auth`,
+# `roles` and `authenticated_response` from the endpoints below.
+session:
+  ttl_seconds: 1800
+  cookie_name: "token"
+  cookie_secure: false
+  token_format: "jwt"     # looks like a bearer JWT; the signature is a decoy
+  issuer: "acme-health-api"
+
 fallback:
   status_code: 404
   response:
     error: "Endpoint not found"
 
 endpoints:
+  # --- Authentication -------------------------------------------------------
   - path: "/login"
     method: "POST"
     status_code: 401
     response:
       error: "Invalid credentials"
+    headers:
+      X-SSO-Node: "sso-01.acme-health.internal"
+    login:
+      # Decoy credentials for the honeypot only; never real accounts.
+      credentials:
+        - username: "admin"
+          password: "admin"
+          role: "admin"
+        - username: "editor"
+          password: "editor"
+          role: "editor"
+      success_status_code: 200
+      success_response:
+        token: "$SESSION_TOKEN"
+        token_type: "Bearer"
+        expires_at: "$SESSION_EXPIRES"
+        user:
+          id: 3
+          username: "$USERNAME"
+          role: "$ROLE"
+          email: "$USERNAME@acme-health.internal"
+          mfa: true
+
+  # --- Public and personalized API -----------------------------------------
   - path: "/users"
     method: "GET"
     status_code: 200
@@ -35,8 +76,155 @@ endpoints:
         - id: 2
           username: "bob"
           role: "editor"
+    # Public list stays the same, but a logged-in caller sees the private view.
+    authenticated_response:
+      requested_by: "$USERNAME"
+      users:
+        - id: 1
+          username: "alice"
+          email: "alice@acme-health.internal"
+          role: "user"
+          mfa: true
+          last_login: "2026-12-17T08:12:04Z"
+        - id: 2
+          username: "bob"
+          email: "bob@acme-health.internal"
+          role: "editor"
+          mfa: false
+          last_login: "2026-12-18T01:45:19Z"
+        - id: 3
+          username: "admin"
+          email: "admin@acme-health.internal"
+          role: "admin"
+          mfa: true
+          api_key: "ah_live_9f2c7d41e8b34a6c"
+
+  - path: "/users/me"
+    method: "GET"
+    status_code: 200
+    response:
+      username: "$USERNAME"
+      role: "$ROLE"
+      last_ip: "$CLIENT_IP"
+      issued_at: "$NOW"
+      expires_at: "$SESSION_EXPIRES"
+    requires_auth: true
+
+  # --- Admin area: role matters --------------------------------------------
   - path: "/admin"
     method: "GET"
-    status_code: 403
+    status_code: 200
     response:
+      admin: true
+      signed_in_as: "$USERNAME"
+      nodes:
+        - "api-prod-01.acme-health.internal"
+        - "api-prod-03.acme-health.internal"
+      database:
+        host: "db-01.acme-health.internal"
+        name: "acme_portal"
+        replicas: 2
+      secrets:
+        - key: "db_password"
+          value: "not-a-real-password"
+        - key: "jwt_secret"
+          value: "not-a-real-secret"
+    requires_auth: true
+    unauthorized_status_code: 403
+    unauthorized_response:
       error: "Forbidden: admin token required"
+    roles: ["admin"]
+    forbidden_response:
+      error: "Insufficient privileges"
+      required_role: "admin"
+
+  - path: "/admin/export"
+    method: "GET"
+    status_code: 200
+    response: |
+      id,username,email,role,mfa
+      1,alice,alice@acme-health.internal,user,true
+      2,bob,bob@acme-health.internal,editor,false
+      3,admin,admin@acme-health.internal,admin,true
+    headers:
+      Content-Disposition: 'attachment; filename="users-export.csv"'
+    requires_auth: true
+    roles: ["admin"]
+
+  # --- Classic exposure bait ------------------------------------------------
+  - path: "/.env"
+    method: "GET"
+    status_code: 200
+    response: |
+      APP_ENV=production
+      APP_URL=https://portal.acme-health.internal
+      DB_HOST=db-01.acme-health.internal
+      DB_DATABASE=acme_portal
+      DB_USERNAME=svc_portal
+      DB_PASSWORD=Summer2024!
+      REDIS_URL=redis://cache-01.acme-health.internal:6379
+      AWS_ACCESS_KEY_ID=AKIAIOSFODNN7EXAMPLE
+      AWS_SECRET_ACCESS_KEY=wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY
+      JWT_SECRET=changeme-prod-8f3a1c
+      SMTP_HOST=smtp.acme-health.internal
+    headers:
+      X-Served-By: "web-02.acme-health.internal"
+
+  - path: "/.git/config"
+    method: "GET"
+    status_code: 200
+    response: |
+      [core]
+        repositoryformatversion = 0
+        filemode = true
+      [remote "origin"]
+        url = https://git.acme-health.internal/platform/portal.git
+        fetch = +refs/heads/*:refs/remotes/origin/*
+      [user]
+        email = deploy@acme-health.internal
+
+  - path: "/backup.sql"
+    method: "GET"
+    status_code: 200
+    response: |
+      -- MySQL dump 10.13  Distrib 8.0.36
+      CREATE TABLE `users` (
+        `id` int NOT NULL,
+        `username` varchar(64) NOT NULL,
+        `password_hash` varchar(255) NOT NULL,
+        `role` varchar(32) NOT NULL
+      );
+      INSERT INTO `users` VALUES
+        (1,'alice','$2y$10$notarealhashnotarealhashnotarealha','user'),
+        (2,'bob','$2y$10$notarealhashnotarealhashnotarealha','editor'),
+        (3,'admin','$2y$10$notarealhashnotarealhashnotarealha','admin');
+    headers:
+      Content-Disposition: 'attachment; filename="backup.sql"'
+      X-Backup-Node: "backup-02.acme-health.internal"
+
+  - path: "/swagger.json"
+    method: "GET"
+    status_code: 200
+    response:
+      openapi: "3.0.1"
+      info:
+        title: "Acme Health Portal API"
+        version: "2.4.0"
+      paths:
+        /login:
+          post:
+            summary: "Authenticate and receive a bearer token"
+        /users:
+          get:
+            summary: "List users"
+        /admin:
+          get:
+            summary: "Admin console (requires role)"
+
+  - path: "/health"
+    method: "GET"
+    status_code: 200
+    response:
+      status: "ok"
+      version: "2.4.0"
+      uptime: 93412
