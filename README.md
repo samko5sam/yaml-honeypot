@@ -1,79 +1,231 @@
 # YAML 設定驅動的 API 蜜罐（行為探測情資蒐集系統）
 
-這是一個**無需修改程式碼，只要編輯 YAML 設定檔**就能快速建立誘餌 API（Honeypot）的輕量系統。它會自動記錄所有打進來的探測請求、辨識常見攻擊行為，並透過視覺化儀表板呈現統計分析與匯出報告。
+本專案是一套可透過 YAML 設定檔快速建立誘餌 API 的輕量化 Honeypot。系統會記錄 HTTP 探測請求、偵測可疑行為，並透過 Streamlit 儀表板提供情資分析、篩選及匯出功能。另支援有狀態的誘餌回應，以及選用的 Claude AI 二次偵測與即時假回應生成。
 
-## 核心功能
-- **YAML 動態生成誘餌 API**：透過 [`config/endpoints.yaml`](config/endpoints.yaml) 自訂路徑、HTTP Method、回傳狀態碼與假回應（預設內建 `/login`、`/users`、`/admin` 及未定義路徑的 Fallback 回應）。
-- **自動記錄與攻擊偵測**：將每筆請求的來源 IP、路徑、Query 參數、Headers 與 Body 存入 SQLite，並即時標記下列可疑行為：
-  - **SQL Injection（SQLi）**
-  - **路徑穿越（Path Traversal）**
-  - **高頻重複登入嘗試（Brute-force）**
-  - **路徑列舉（Enumeration）**：同一來源 60 秒內嘗試 5 個以上不同的未定義路徑。
-  - **跨站腳本（XSS）、命令注入、伺服器端請求偽造（SSRF）**：儀表板以 MITRE ATT&CK `T1190` 標示疑似探測公開服務弱點的請求。
-  - **掃描工具指紋**：依 User-Agent 辨識已知工具，對應主動掃描 `T1595`。技術編號與說明顯示在攻擊分類圖下方。
-- **情資儀表板與 CSV 匯出**：內建 Streamlit 儀表板，顯示總請求數、可疑比例、攻擊分類、熱門探測路徑、時間趨勢圖，並支援篩選與 CSV 下載。
-- **公開來源 IP 情資**：查詢國家代碼、ASN 與已知惡意標記，並支援防火牆清單及 STIX 2.1 下載。
+## 助教快速開始
 
----
+**不需要 API Key 即可啟動及測試主要功能。** 建議先執行一般模式，確認系統正常後，再視需要啟用 AI。
 
-## 快速開始（推薦：Docker 一鍵啟動）
+| 功能 | 一般模式 | AI 模式 |
+| --- | --- | --- |
+| YAML 誘餌 API、請求記錄 | ✓ | ✓ |
+| 規則式攻擊偵測、情資儀表板 | ✓ | ✓ |
+| Stateful Responses（假登入、Session、角色驗證） | ✓ | ✓ |
+| AI 二次攻擊偵測 | — | 選用 |
+| AI 即時假回應生成 | — | 選用 |
 
-只要本機已安裝 **Docker** 與 **Docker Compose**，不需設定 Python 環境即可啟動整套系統：
+### 1. 下載及啟動
+
+需求：已安裝並啟動 Docker（包含 Docker Compose v2），首次建置需可下載依賴套件。以下指令適用於 macOS/Linux 或 Windows 的 Git Bash（建議 Windows 使用 Git Bash，以避免 PowerShell 的 JSON 引號和跨行指令差異）。
 
 ```bash
-# 1. 下載專案
 git clone https://github.com/samko5sam/yaml-honeypot.git
 cd yaml-honeypot
-
-# 2. （選用）複製環境變數範本以自訂埠號或設定
 cp .env.example .env
+```
 
-# 3. 建置並於背景啟動「API 蜜罐」與「儀表板」
+請在新下載的專案中編輯 `.env`，將測試服務限定在本機，並關閉 AI：
+
+```dotenv
+HONEYPOT_PORT=127.0.0.1:8000
+DASHBOARD_PORT=127.0.0.1:8501
+HONEYPOT_TRUST_XFF=0
+ANTHROPIC_API_KEY=
+AI_LIVE_RESPONSES=0
+AI_LIVE_DAILY_LIMIT=50
+```
+
+上述 port 設定配合目前 Compose 的主機埠映射格式，會將 API 與儀表板綁定至 loopback。若已有 `.env`，請先確認內容，不必覆蓋既有設定。
+
+```bash
 docker compose up -d --build
-```
-
-啟動完成後，打開瀏覽器或終端機即可使用：
-- **Streamlit 情資儀表板**：`http://localhost:8501`
-- **API 蜜罐伺服器**：`http://localhost:8000`
-
-### 馬上試試看（發送模擬探測請求）
-你可以透過 `curl` 發送幾筆請求，再到 `http://localhost:8501` 點擊「重新整理資料」觀察偵測結果：
-
-```bash
-# 1. 正常存取誘餌端點
-curl http://localhost:8000/users
-
-# 2. 模擬 SQL Injection 探測
-curl "http://localhost:8000/users?id=1%20OR%201=1--"
-
-# 3. 模擬路徑穿越探測
-curl --path-as-is "http://localhost:8000/../../etc/passwd"
-
-# 4. 探測未定義的隱藏路徑（觸發 Fallback 記錄）
-curl http://localhost:8000/.env
-```
-
-### 常用 Docker 管理指令
-```bash
-# 查看服務狀態與即時日誌
 docker compose ps
-docker compose logs -f
-
-# 停止並移除容器（蒐集到的資料會保留在 ./data/honeypot.db）
-docker compose down
 ```
+
+等待服務啟動後：
+
+| 服務 | 本機網址 |
+| --- | --- |
+| 情資儀表板 | http://127.0.0.1:8501 |
+| API 蜜罐 | http://127.0.0.1:8000 |
+
+快速確認：
+
+```bash
+curl -i http://127.0.0.1:8000/health
+```
+
+預期取得 HTTP 200 及虛構服務狀態資訊。如果服務尚未就緒，稍候後重新執行；可用 `docker compose logs honeypot dashboard` 排查問題。
+
+### 2. 測試規則式偵測及請求記錄
+
+以下請求只應發送至本機測試用蜜罐。
+
+```bash
+# 正常存取（200）
+curl -i http://127.0.0.1:8000/users
+
+# 模擬 SQL Injection 探測
+curl -i "http://127.0.0.1:8000/users?id=1%20OR%201=1--"
+
+# 模擬存取不存在的端點（一般模式：404）
+curl -i http://127.0.0.1:8000/not-configured-demo
+
+# 存取虛構的環境設定檔（已定義的誘餌：200）
+curl -i http://127.0.0.1:8000/.env
+```
+
+開啟儀表板，點選「重新整理資料」查看請求紀錄、可疑比例及攻擊類別。HTTP 回應狀態與偵測結果是不同概念：蜜罐可以回傳看似正常的誘餌內容，同時記錄可疑探測。
+
+若部分事件未出現在統計中，檢查時間、關鍵字、攻擊類別與客戶輪廓篩選設定。所有原始偵測紀錄仍保留於 SQLite。
+
+### 3. 測試 Stateful Responses（不需 AI）
+
+預設 YAML 模擬虛構的 Acme Health API。未登入與登入後會看到不同內容，並可依假帳號角色限制誘餌端點。
+
+```bash
+# (1) 尚未登入：預期 403
+curl -i http://127.0.0.1:8000/admin
+
+# (2) 使用虛構 admin 帳號登入：預期 200，並儲存 session cookie
+curl -i -c admin-cookie.txt \
+  -H "Content-Type: application/json" \
+  -d '{"username":"admin","password":"admin"}' \
+  http://127.0.0.1:8000/login
+
+# (3) 帶入 cookie 存取受保護端點：預期 200
+curl -i -b admin-cookie.txt http://127.0.0.1:8000/admin
+curl -i -b admin-cookie.txt http://127.0.0.1:8000/users/me
+
+# (4) 比較公開及登入後的 /users 回應
+curl -i http://127.0.0.1:8000/users
+curl -i -b admin-cookie.txt http://127.0.0.1:8000/users
+
+# (5) 使用虛構 editor 帳號登入，再存取 admin 端點
+curl -i -c editor-cookie.txt \
+  -H "Content-Type: application/json" \
+  -d '{"username":"editor","password":"editor"}' \
+  http://127.0.0.1:8000/login
+curl -i -b editor-cookie.txt http://127.0.0.1:8000/admin
+```
+
+預期 editor 能成功登入，但存取 /admin 時因角色不符而被拒絕。所有帳密、Token、內部主機名稱、資料庫資訊及回應內容均為虛構，不代表任何真實系統。Cookie 檔案僅供本機測試，測試後可自行移除，請勿提交至 GitHub。
 
 ---
 
-## 自訂誘餌 API（免寫程式）
+## 選用 AI 功能
 
-編輯 [`config/endpoints.yaml`](config/endpoints.yaml) 即可調整誘餌端點或暴力破解偵測門檻：
+兩種 AI 功能可以分別啟用。一般模式不需要 Claude 帳號或 API Key，Stateful Responses 也不依賴 AI。
+
+### A. AI 二次偵測（AI Review）
+
+規則未命中的請求可由獨立的 AI worker 交給 Claude 進行二次檢查，可疑者標記為 `ai_suspicious`，供人工確認。
+
+1. 在本機 `.env` 中填入自行取得的 `ANTHROPIC_API_KEY`。勿將金鑰貼到 README、報告、終端輸出截圖或 GitHub。
+2. 如只想測試二次偵測，保留 `AI_LIVE_RESPONSES=0`。
+3. 啟動 AI profile：
+
+```bash
+docker compose --profile ai up -d --build
+docker compose --profile ai ps
+```
+
+發送測試請求至已定義的 API，讓 AI review worker 有可分析的資料：
+
+```bash
+curl -i "http://127.0.0.1:8000/users?q=demo"
+curl -i "http://127.0.0.1:8000/users?q=%24%7Bjndi%3Aldap%3A%2F%2Fexample.invalid%2Fdemo%7D"
+```
+
+第二筆為合成的測試字串；蜜罐不應實際執行其中的內容。等待至少一個檢查週期後重新整理儀表板。Worker 每 60 秒最多檢查 20 筆最新未命中規則的請求，模型可能將其判為可疑或正常。若規則本身已命中，不會再進行這項 AI 二次檢查。
+
+```bash
+docker compose --profile ai logs -f ai-review
+```
+
+**注意：** 啟用後，經過常見敏感欄位過濾的請求內容會送往 Anthropic API，可能產生費用。過濾並不能保證移除所有敏感資訊，因此請只使用合成測試資料。AI 可能誤判或受到輸入內容中的指令干擾，不能取代人工判斷。
+
+### B. AI 即時假回應（AI Live Responses）
+
+未定義的 GET/POST 路徑可由 Claude 生成合理的虛構回應，增加誘餌的真實感；已定義路徑仍依 YAML 與 session 設定處理。
+
+在 `.env` 中設定自己的金鑰，並調整：
+
+```dotenv
+AI_LIVE_RESPONSES=1
+AI_LIVE_DAILY_LIMIT=5
+```
+
+建議助教先使用較小的每日呼叫上限。如果只想測試即時回應、不啟用二次偵測，先停止可能仍在執行的 AI worker 和服務（不會清除 DB），再重新啟動：
+
+```bash
+docker compose --profile ai down
+docker compose up -d --build honeypot dashboard
+```
+
+若同時需要 AI 二次偵測，則改用：
+
+```bash
+docker compose --profile ai up -d --build
+```
+
+使用 YAML 未定義的新路徑進行測試：
+
+```bash
+curl -i http://127.0.0.1:8000/api/demo-info
+curl -i http://127.0.0.1:8000/api/demo-info
+```
+
+第一次可能較慢；重複請求可沿用快取。實際狀態碼及回應內容由模型生成，不保證完全一致。AI 接收 HTTP 方法、經過過濾的路徑及登入狀態；超出每日上限或 API 失敗時，則回到 YAML 的 fallback。
+
+Stateful Responses 也能提供登入狀態給 AI 即時回應，使產生的誘餌內容能配合使用者身分。
+
+### 關閉 AI / 結束測試
+
+```bash
+docker compose --profile ai down
+```
+
+如需重新回到一般模式，將 `.env` 的 `AI_LIVE_RESPONSES` 設為 0，清空 `ANTHROPIC_API_KEY`，再執行 `docker compose up -d --build`。此操作不會刪除 `data/honeypot.db` 中已蒐集的資料。
+
+---
+
+## 核心功能及系統架構
+
+- **YAML 動態 API：** 設定路徑、HTTP Method、狀態碼、回應本文與標頭，以及未定義路徑的 fallback。
+- **規則與行為偵測：** SQL injection、路徑穿越、重複登入、路徑列舉（同一來源 60 秒內探測至少 5 個不同未定義路徑）、XSS、命令注入、SSRF、掃描工具 User-Agent 指紋等。
+- **MITRE ATT&CK：** 儀表板提供技術對照，例如 T1190（疑似探測公開服務弱點）、T1595（主動掃描）。此分類不代表攻擊已成功。
+- **有狀態的誘餌：** 使用 session、角色與動態佔位符，模擬真實 API 的登入及授權行為。
+- **選用 AI：** 二次分類未命中規則的流量，以及生成未定義路徑的合理假回應。
+- **SQLite / Streamlit：** 儲存請求紀錄，呈現可疑比例、分類、熱門路徑、時間趨勢及明細，並提供 CSV 匯出。
+- **情資分析：** 依產業與技術堆疊調整告警優先順序；對公開 IP 進行 ASN、國家代碼及已知惡意來源分析，支援 STIX 2.1 與防火牆清單匯出。
+
+```text
+HTTP Request
+    |
+    v
+FastAPI Honeypot <-- YAML Configuration
+    |  |  |
+    |  |  +-- Optional AI Live Response
+    |  +----- Session / Role-aware Decoy
+    +-------- Rule-based Detection
+    |
+    v
+SQLite <----- Optional AI Review Worker
+    |
+    v
+Streamlit Dashboard / Threat Intelligence Export
+```
+
+## 自訂誘餌 API
+
+主要設定檔為 `config/endpoints.yaml`。以下為基本範例；請先備份設定，避免意外覆蓋預設的 stateful demo。
 
 ```yaml
 detection:
-  login_path: "/login"        # 監控重複登入的路徑
-  login_threshold: 5          # 時間窗內超過幾次視為 Brute-force
-  login_window_seconds: 60    # 滑動時間窗（秒）
+  login_path: "/login"
+  login_threshold: 5
+  login_window_seconds: 60
 
 fallback:
   status_code: 404
@@ -81,78 +233,33 @@ fallback:
     error: "Endpoint not found"
 
 endpoints:
-  - path: "/login"
-    method: "POST"
-    status_code: 401
+  - path: "/example"
+    method: "GET"
+    status_code: 200
     response:
-      error: "Invalid credentials"
+      status: "ok"
 ```
 
-修改並存檔後，重啟蜜罐容器即可生效（無需重新建置映像檔）：
+修改設定後：
+
 ```bash
 docker compose restart honeypot
 ```
 
-### 有狀態的誘餌：假登入與 session（選用）
+### Stateful Responses 設定
 
-預設的 endpoint 是無狀態的：不論先前發生什麼，每次都回固定內容。若想讓誘餌更像真系統，可設定假登入與受保護端點，讓駭客「登入成功」後看到不同資料：
+預設配置包含 `session`、`login.credentials`、`requires_auth`、`roles`、`authenticated_response` 等欄位。可以依需求調整假帳號與受保護路徑。
 
-```yaml
-session:
-  ttl_seconds: 1800      # 假 token 有效期
-  cookie_name: "session" # 發給對方的 cookie 名稱
-  token_format: "jwt"    # opaque（預設）或 jwt 形狀的誘餌 token
-  issuer: "acme-health-api"
+- Session 預設有效期為 1800 秒；存在伺服器記憶體，重新啟動後失效，且數量有上限。
+- 假登入成功後可使用 cookie 或 Authorization Bearer token；也支援 X-API-Key 與 body token 欄位。
+- 支援 JWT 外觀的誘餌 token 或 opaque token。JWT 外觀不代表是真實服務的授權憑證。
+- 支援 `$SESSION_TOKEN`、`$USERNAME`、`$ROLE`、`$SESSION_EXPIRES`、`$CLIENT_IP`、`$NOW`、`$REQUEST_ID` 等回應佔位符。
+- `server.headers` 可配置虛構服務指紋，Compose 預設搭配 Uvicorn 的 `--no-server-header`。
+- 若只需無狀態的回應，可移除對應 endpoint 的 `login`、`requires_auth`、`roles` 及 `authenticated_response` 設定。
 
-endpoints:
-  - path: "/login"
-    method: "POST"
-    status_code: 401          # 帳密錯誤時的回應
-    response:
-      error: "Invalid credentials"
-    login:
-      credentials:           # 誘餌帳密，非真實憑證
-        - username: "admin"
-          password: "admin"
-          role: "admin"
-        - username: "editor"
-          password: "editor"
-          role: "editor"
-      success_status_code: 200
-      success_response:
-        token: "$SESSION_TOKEN"   # 自動替換為隨機 token
-        user:
-          username: "$USERNAME"  # 自動替換為登入的帳號
-          role: "$ROLE"
-  - path: "/admin"
-    method: "GET"
-    status_code: 200             # 帶有效 token 時的回應
-    response:
-      admin: true
-      signed_in_as: "$USERNAME"
-    headers:
-      X-Node: "api-prod-01.internal"
-    requires_auth: true
-    roles: ["admin"]             # 只有 admin 角色能通過
-    unauthorized_status_code: 403
-    unauthorized_response:
-      error: "Forbidden: admin token required"
-    forbidden_response:
-      error: "Insufficient privileges"
-```
+## 客戶輪廓與處置建議（選用）
 
-- 帳密符合 `login.credentials` 時，伺服器回傳 `success_response` 並附上 `Set-Cookie`；之後的請求帶 `Authorization: Bearer <token>`、cookie、`X-API-Key` 或 body 中的 `token` 欄位即可通過驗證。
-- `requires_auth: true` 的端點在沒有有效 session 時回 `unauthorized_response`；有效時回 `response`（或 `authenticated_response`）。
-- `roles: ["admin"]` 會依登入帳號的 `role` 再篩一層：角色不符回 `forbidden_response`。`editor`／`admin` 兩種誘餌帳號可示範差異。
-- `authenticated_response` 也可用在不需要登入的端點：未登入看到公開版本，登入後看到私人版本。
-- 回應內容與 `headers` 支援佔位符：`$SESSION_TOKEN`、`$USERNAME`、`$ROLE`、`$SESSION_EXPIRES`、`$CLIENT_IP`、`$NOW`、`$REQUEST_ID`。
-- 頂層 `server.headers` 可覆寫所有回應的 `Server` 等指紋標頭（搭配 `uvicorn --no-server-header`）。
-- session 只存在伺服器記憶體中，重啟即失效，且數量有上限（`max_sessions`）。範例 YAML 的帳密、金鑰與內部主機名稱全是虛構誘餌，不是真實憑證。
-- AI 即時假回應也會收到「是否已登入」，對未定義路徑給出與身分一致的回應。
-
-### 客戶輪廓與處置建議（選用）
-
-攻擊分類圖下方的「處置建議」會顯示已偵測類別的建議與預設優先順序。若要依產業和技術堆疊篩選告警並調整優先順序，可在同一份 YAML 中加入頂層的 `customer_profile`。
+在 YAML 頂層加入：
 
 ```yaml
 customer_profile:
@@ -160,87 +267,97 @@ customer_profile:
   technology_stack: [postgresql, login]
 ```
 
-此例會標示 SQLi、重複登入與掃描工具指紋。攻擊分類圖下方列出告警與優先順序（P1 最高），下一行顯示處置建議。例如，`postgresql` 讓 SQLi 成為相關告警，`healthcare` 將其提高至 P1，建議檢查資料庫存取紀錄並採用參數化查詢。
+儀表板會依產業與技術環境呈現相關告警、優先順序與處置建議。例如 healthcare/finance 環境的相關 SQLi、路徑穿越或登入攻擊可以提高優先順序。掃描工具指紋適用於所有輪廓。優先順序 P1 為最高。
 
-技術堆疊可填產品名稱或功能標籤，例如 `sql`、`html`、`shell`、`outbound-http`、`filesystem`、`auth`。掃描工具指紋適用於所有輪廓。產業填入 `healthcare` 或 `finance` 時，相關的 SQLi、路徑穿越與重複登入告警會提高至 P1。輪廓套用於查詢時的可疑統計、明細標籤與 CSV，SQLite 保留完整偵測紀錄。
+技術堆疊可填產品名稱或功能標籤，例如 `sql`、`html`、`shell`、`outbound-http`、`filesystem`、`auth`。輪廓僅改變查詢時的呈現與相關性，SQLite 保留完整偵測紀錄。
 
-本機執行時，存檔後重新整理儀表板即可套用至歷史資料。使用預設 Docker Compose 時，儀表板讀取映像檔內的設定；修改輪廓後執行 `docker compose up -d --build dashboard`。使用 Coolify 自訂輪廓時，請將同一份 YAML 掛載至 dashboard 容器的 `/app/config/endpoints.yaml`。
+本機模式存檔後重新整理儀表板即可；預設 Docker Compose 中，修改輪廓之後請重新建置 dashboard：
 
----
-
-## 來源 IP 情資與分享
-
-在請求明細下方開啟「分析目前篩選範圍的公開 IP」，即可查看來源的國家代碼、自治系統編號（ASN）及 Feodo Tracker 名單狀態。分析沿用目前的時間、輪廓與明細篩選，僅處理畫面載入的請求。國家代碼來自網路位址登記資料，不能用來判定個人所在地。
-
-在 PowerShell 從專案根目錄下載兩份公開資料。預設 Docker Compose 與本機儀表板共用 `data/`。先下載至暫存檔，成功後再替換，接著重新整理頁面：
-
-```powershell
-New-Item -ItemType Directory -Force data | Out-Null
-curl.exe -fL https://api.iptoasn.com/data/ip2asn-combined.tsv.gz -o data/ip2asn.tmp
-if ($LASTEXITCODE -eq 0) { Move-Item -Force data/ip2asn.tmp data/ip2asn-combined.tsv.gz }
-curl.exe -fL https://feodotracker.abuse.ch/downloads/ipblocklist.txt -o data/feodo.tmp
-if ($LASTEXITCODE -eq 0) { Move-Item -Force data/feodo.tmp data/ipblocklist.txt }
+```bash
+docker compose up -d --build dashboard
 ```
 
-儀表板在本機查詢資料檔。Feodo 名單以檔案修改時間判定新鮮度，滿 24 小時即視為過期。名單過期、無法讀取或時間在未來時，惡意標記顯示「未知」。請定期更新名單並重新整理頁面。回送、內網與無效位址會略過，僅使用 localhost 測試時可能沒有可匯出的項目。
+Coolify 自訂部署時，請讓 dashboard 使用同一份 YAML 設定（容器路徑 `/app/config/endpoints.yaml`）。
 
-若畫面顯示「目前篩選範圍沒有可分享的公開 IP」，請確認選取的資料庫含公開來源，並檢查時間、攻擊類別與關鍵字篩選。可疑但未列名的公開來源仍可匯出 STIX 觀測；只有有效名單命中時才會啟用防火牆清單下載。
+## 公開 IP 情資及匯出（選用）
 
-- **防火牆清單**每行一個 IP，只收錄目前篩選範圍內、且被有效 Feodo 名單列出的公開來源。
-- **STIX 2.1** 將可疑或已列名來源匯出為 IP 與觀測物件，包含觀測次數及時間。已列名來源另附 Indicator 與來源連結。匯出內容僅含來源情資，不含請求標頭、路徑或本文。
+此功能不影響助教測試核心 API 及偵測功能。在儀表板請求明細中的公開 IP 分析區，可以查看網路登記國家代碼、ASN 及 Feodo Tracker 名單狀態。國家代碼不代表個人的實際所在地。
 
-## 環境變數說明
+若需測試，先下載公開資料到專案的 `data/` 目錄：
 
-可透過 `.env`（參考 [`.env.example`](.env.example)）或部署平台設定以下參數：
+```bash
+mkdir -p data
+curl -fL https://api.iptoasn.com/data/ip2asn-combined.tsv.gz -o data/ip2asn.tmp &&
+  mv data/ip2asn.tmp data/ip2asn-combined.tsv.gz
+curl -fL https://feodotracker.abuse.ch/downloads/ipblocklist.txt -o data/feodo.tmp &&
+  mv data/feodo.tmp data/ipblocklist.txt
+```
 
-| 變數名稱 | 預設值 | 說明 |
-| :--- | :--- | :--- |
-| `HONEYPOT_PORT` | `8000` | Docker Compose 對外開放的 API 蜜罐埠號 |
-| `DASHBOARD_PORT` | `8501` | Docker Compose 對外開放的儀表板埠號 |
-| `HONEYPOT_TRUST_XFF` | `0` | 是否信任 `X-Forwarded-For` 標頭。**部署於反向代理（如 Nginx、Traefik、Coolify）後方時請設為 `1`**，直接對外暴露時請維持 `0` 以免攻擊者偽造 IP |
-| `HONEYPOT_CONFIG` | `config/endpoints.yaml` | YAML 設定檔路徑（容器內預設 `/app/config/endpoints.yaml`） |
-| `HONEYPOT_DB` | `data/honeypot.db` | SQLite 資料庫路徑（容器內預設 `/app/data/honeypot.db`） |
+Windows PowerShell 請使用 `curl.exe`、`New-Item -ItemType Directory -Force data` 與 `Move-Item -Force`；僅在下載成功後替換原資料檔。
 
----
+- Feodo 名單超過 24 小時、無法讀取或檔案時間異常時，惡意標記顯示未知。
+- 本機 loopback、私有 IP 和無效位址會略過，僅使用 localhost 測試可能沒有公開 IP 情資可供匯出。
+- 防火牆清單只匯出目前篩選範圍內且有效惡意來源名單命中的公開 IP，並不自動修改防火牆。
+- STIX 2.1 匯出觀測來源、次數、時間與適用的 Indicator，不包含請求本文、路徑或標頭。
 
-## 本機直接執行（不使用 Docker）
+## 環境變數
 
-若希望直接在 Python 環境執行（需 **Python 3.11+**）：
+| 變數 | 預設值 | 用途 |
+| --- | --- | --- |
+| HONEYPOT_PORT | 8000 | API 主機埠；本機測試建議 127.0.0.1:8000 |
+| DASHBOARD_PORT | 8501 | 儀表板主機埠；本機測試建議 127.0.0.1:8501 |
+| HONEYPOT_TRUST_XFF | 0 | 直接接收請求時保持 0，避免來源 IP 偽造；僅在可信反向代理且代理妥善處理標頭時啟用 |
+| HONEYPOT_CONFIG | config/endpoints.yaml | YAML 設定；容器預設 /app/config/endpoints.yaml |
+| HONEYPOT_DB | data/honeypot.db | SQLite 路徑；容器預設 /app/data/honeypot.db |
+| ANTHROPIC_API_KEY | 空白 | 選用 AI 功能的 API 金鑰 |
+| AI_LIVE_RESPONSES | 0 | 設為 1 啟用 AI 即時假回應 |
+| AI_LIVE_DAILY_LIMIT | 50 | AI 即時假回應的每日呼叫上限 |
+
+## 本機 Python 執行與自動化測試（選用）
+
+若不使用 Docker，需 Python 3.11 或更新版本。
 
 ```bash
 python3 -m venv .venv
-source .venv/bin/activate      # Windows PowerShell 請改用 .venv\Scripts\activate
-pip install -e ".[dev]"        # 若僅需啟動服務不跑測試，可改用 pip install -e .
-
-# 執行自動化測試
+source .venv/bin/activate
+pip install -e '.[dev]'
 pytest tests/ -v
-
-# 終端機 1：啟動 API 蜜罐
-uvicorn honeypot.server:app --host 0.0.0.0 --port 8000 --no-server-header
-
-# 終端機 2：啟動儀表板
-streamlit run dashboard/app.py
 ```
 
----
+Windows PowerShell 的環境啟用指令為 `.venv\Scripts\Activate.ps1`。僅需執行服務、不跑測試時可使用 `pip install -e .`。
 
-## 參與開發與測試
+透過兩個終端機啟動服務：
 
-想修改程式、執行 `pytest` 自動化測試、跑偵測效能評估（TPR / FPR）或發布新版本映像檔，請參閱 **[開發者指南（DEVELOPMENT.md）](DEVELOPMENT.md)**。
+```bash
+# 終端機 1
+uvicorn honeypot.server:app --host 127.0.0.1 --port 8000 --no-server-header
 
-## AI 二次檢查（選用）
+# 終端機 2（啟用相同的 Python 虛擬環境）
+streamlit run dashboard/app.py --server.address 127.0.0.1 --server.port 8501
+```
 
-規則沒有命中的請求，可交給 Claude 再檢查一次，可疑者標記為 `ai_suspicious`，需人工確認。
-啟用後，請求內容（已移除常見的密碼、Token、Cookie 欄位）會送到 Anthropic API，並產生 API 費用。
-每 60 秒最多檢查 20 筆最新請求。AI 可能誤判，也可能被請求內容中的指令誤導。
+測試包含 YAML 設定、API、偵測規則、路徑列舉、session、AI 偵測和即時回應、儀表板、情資及整合測試。開發與其他評估方式請參閱 [DEVELOPMENT.md](DEVELOPMENT.md)。
 
-1. 在 `.env` 填入 `ANTHROPIC_API_KEY`
-2. `docker compose --profile ai up -d --build`
+## 常用 Docker 指令與疑難排解
 
-比較加入 AI 前後的效果：`python -m scripts.evaluate_ai holdout.json`
+| 操作 | 指令 |
+| --- | --- |
+| 查看服務 | `docker compose ps` |
+| 查看一般服務日誌 | `docker compose logs -f` |
+| 查看 AI worker 日誌 | `docker compose --profile ai logs ai-review` |
+| 重新啟動蜜罐 | `docker compose restart honeypot` |
+| 停止所有服務（含 AI） | `docker compose --profile ai down` |
 
-## AI 即時假回應（選用）
+- **無法啟動：** 確認 Docker 已啟動、對應 port 未被佔用，並檢查服務日誌。
+- **儀表板沒有紀錄：** 確認 API 正常、已發送請求並重新整理資料，檢查篩選條件。
+- **AI 沒有結果：** 確認 `ai-review` 是否已啟動、API Key 是否可用、等待檢查週期、檢查日誌。已命中規則的請求不會進入 AI 二次檢查。
+- **更改 YAML 沒有效果：** 重新啟動蜜罐；若更改 customer profile，重新建置 dashboard。
+- **需要乾淨的測試資料：** 請使用新下載的專案或備份既有的 `data/honeypot.db`。停止容器不會刪除資料庫，也不必清除原始紀錄才能測試。
 
-在 `.env` 設定 `AI_LIVE_RESPONSES=1` 與 `ANTHROPIC_API_KEY`，未定義的 GET/POST 路徑會由 Claude 產生假回應。
-只會送出方法與過濾後的路徑；相同路徑沿用快取，每日呼叫次數上限為 `AI_LIVE_DAILY_LIMIT`。
-超過上限或 API 失敗時回到 fallback。首次回應較慢，且 API 金鑰位於對外服務中，請使用有額度限制的專用金鑰。
+## 安全性與限制
+
+此專案為教學用途的 API honeypot 原型，建議在 localhost 或經授權、與正式環境隔離的測試網路使用。請不要將儀表板、資料庫或帶有真實 API 金鑰的服務直接暴露至公網。
+
+所有示範帳號、密碼、金鑰形狀的字串、內部主機名稱及資料均為誘餌，不應在任何真實系統使用。不要使用真實個資或帳密進行測試。請保持 `.env` 私有，不要提交至版本控制；AI 功能可能產生 API 費用，並存在模型誤判與提示注入風險。
+
+系統提供探測紀錄和情資分析，不等同於正式的入侵防禦或自動阻擋系統。
